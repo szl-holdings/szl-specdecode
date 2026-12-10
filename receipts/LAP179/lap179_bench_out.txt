@@ -1,0 +1,59 @@
+{
+ "adaptive_router": {
+  "accept_rate": 0.8424,
+  "incumbents": {
+   "0": "heavy-early",
+   "1": "heavy-early",
+   "2": "heavy-early",
+   "3": "light-late",
+   "4": "light-late",
+   "5": "light-late",
+   "6": "light-late",
+   "7": "light-late"
+  },
+  "switches": 8
+ },
+ "static_heavy_only": {
+  "accept_rate": 0.4343,
+  "incumbents": {
+   "0": "heavy-early",
+   "1": "heavy-early",
+   "2": "heavy-early",
+   "3": "heavy-early",
+   "4": "heavy-early",
+   "5": "heavy-early",
+   "6": "heavy-early",
+   "7": "heavy-early"
+  },
+  "switches": 0
+ },
+ "static_light_only": {
+  "accept_rate": 0.6929,
+  "incumbents": {
+   "0": "light-late",
+   "1": "light-late",
+   "2": "light-late",
+   "3": "light-late",
+   "4": "light-late",
+   "5": "light-late",
+   "6": "light-late",
+   "7": "light-late"
+  },
+  "switches": 0
+ },
+ "static_parallel_only": {
+  "accept_rate": 0.4893,
+  "incumbents": {
+   "0": "parallel-one-shot",
+   "1": "parallel-one-shot",
+   "2": "parallel-one-shot",
+   "3": "parallel-one-shot",
+   "4": "parallel-one-shot",
+   "5": "parallel-one-shot",
+   "6": "parallel-one-shot",
+   "7": "parallel-one-shot"
+  },
+  "switches": 0
+ },
+ "adaptive_gain_pts_over_best_static": 14.95
+}
