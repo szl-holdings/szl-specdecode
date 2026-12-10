@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 SZL Holdings
-"""specrouter v0.1.0 test rail — 10 fail-closed tests, no deps.
+"""specrouter v0.1.1 test rail — 13 fail-closed tests, no deps.
 
 Standalone-runnable (python -B tests/test_specrouter.py -v) and pytest-compatible.
 All assertions are fail-closed: any failure exits non-zero.
+
+v0.1.1 (LAP182 repair of merged v0.1.0) adds two regression tests:
+- test_zero_data_no_incumbent_flip: v0.1.0 scored route() challenges raw
+  but initialization cost-adjusted, so a zero-telemetry incumbent could
+  be flipped by a challenger on raw priors alone (observed live: p3
+  flipped light->heavy with n=0 in both cells within 5 rounds).
+- test_partial_assignment_no_phantom_refusals: v0.1.0's observe_round
+  iterated range(max_draft_len), manufacturing a NO_ASSIGNMENT refusal
+  for every undrafted position on every partial round (13,975 phantom
+  refusals in one 2,000-round harness).
 """
 
 import random
@@ -140,7 +150,7 @@ class SpecRouterTests(unittest.TestCase):
         blob = repr(r1.receipt())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: found {banned!r}")
-        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.0")
+        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.1")
 
     def test_update_rejected_increments_per_cell(self):
         r = SpecRouter([HEAVY, LIGHT])
@@ -156,6 +166,63 @@ class SpecRouterTests(unittest.TestCase):
         self.assertGreaterEqual(m["accept_rate"], 0.0)
         self.assertLessEqual(m["accept_rate"], 1.0)
         self.assertGreater(m["accepted_tokens"], 0)
+
+    def test_zero_data_no_incumbent_flip(self):
+        """v0.1.1 regression A: with NO telemetry, incumbents must stay at
+        the cost-adjusted prior-best forever. v0.1.0 flipped zero-data
+        incumbents on raw prior comparisons (route/init metric mismatch)."""
+        r = SpecRouter([HEAVY, LIGHT, PARALLEL])
+        initial = r.route_round()
+        for _ in range(50):
+            after = r.route_round()
+        self.assertEqual(initial, after, "zero-data routing must be stationary")
+        for b in r.bandits.values():
+            self.assertEqual(b.switch_events, [], "no switch may occur without telemetry")
+        self.assertEqual(r.refusals, [])
+
+    def test_partial_assignment_no_phantom_refusals(self):
+        """v0.1.1 regression B: observing a partial round must not
+        manufacture refusals for positions that were simply not drafted."""
+        r = SpecRouter([HEAVY, LIGHT])
+        out = r.observe_round({0: "heavy-early"}, {0: 1}, {0: 1})
+        self.assertEqual(sorted(out.keys()), [0])
+        self.assertEqual(out[0], (True, "OK"))
+        self.assertEqual(r.refusals, [], "undrafted positions are not refusals")
+        self.assertEqual(r.bandits[0].stats["heavy-early"].n, 1)
+        # explicit None still fails closed, as do bad positions
+        out2 = r.observe_round({0: None}, {0: 1}, {0: 1})
+        self.assertEqual(out2[0][1], "NO_ASSIGNMENT")
+        out3 = r.observe_round({99: "heavy-early"}, {99: 1}, {99: 1})
+        self.assertEqual(out3[99][1], "POSITION_OUT_OF_RANGE")
+
+    def test_scheduled_probe_routes_least_sampled_challenger(self):
+        """v0.1.1 fix D: every PROBE_INTERVAL-th round, positions with
+        telemetry route their least-sampled challenger (bounded discovery);
+        the incumbent itself is untouched — a probe is not a switch."""
+        from szl_specdecode.specrouter import PROBE_INTERVAL
+
+        r = SpecRouter([HEAVY, LIGHT])
+        # warm: 64 route_round calls with all-accept telemetry
+        for _ in range(PROBE_INTERVAL):
+            a = r.route_round()
+            r.observe_round(a, {p: 1 for p in a}, {p: 1 for p in a})
+        self.assertEqual(r.bandits[0].stats["light-late"].n, 0, "no challenger data yet")
+        # the 65th call is a probe round (rounds counted from 1)
+        probe = r.route_round()
+        self.assertEqual(probe[0], "light-late", "probe must route the unsampled challenger")
+        self.assertEqual(r.probe_rounds, 1)
+        # incumbent untouched by the probe
+        self.assertEqual(r.bandits[0].incumbent, "heavy-early")
+        self.assertEqual(r.bandits[0].switch_events, [])
+        # next round: incumbent resumes
+        nxt = r.route_round()
+        self.assertEqual(nxt[0], "heavy-early")
+        # zero-telemetry router never probes (fail-closed stationary)
+        r2 = SpecRouter([HEAVY, LIGHT])
+        for _ in range(PROBE_INTERVAL + 2):
+            r2.route_round()
+        self.assertEqual(r2.probe_rounds, 0)
+        self.assertIn("probe_rounds", r2.receipt())
 
 
 if __name__ == "__main__":

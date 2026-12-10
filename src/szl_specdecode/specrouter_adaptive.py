@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 SZL Holdings
+"""specrouter v0.2.0 — routed ADAPTIVE draft planning + attested spec-decode receipts.
+
+The 2026-12-10 frontier combination no leader has (LAP179 harvest + LAP182):
+- HCSpec (ACL 2026) routes positions across STATIC tiers, fixed draft length.
+- DART (EMNLP 2026) / P-EAGLE (Speculators v0.6.0) parallel-draft ONE family.
+- SpecForge v0.3.0 (LMSYS) unifies families; choice static per deployment.
+- The receipt ecosystem (IETF RATS AIR v1, Finest-AI/inference-receipts,
+  AFiR ML-DSA-65 for SPICE) attests SERVING, never speculative decoding.
+Nobody combines even two of: per-position family routing, adaptive draft
+length, attested receipts. This module combines all three, on top of this
+repo's own distribution-exact machinery (_adaptive.adaptive_draft_length,
+expected_accepted) and specrouter v0.1.1 (live per-position bandit).
+
+THE STRUCTURAL INSIGHT (chain liveness, LAP182): under sequential
+verification a routed plan is not just per-position head choice — a
+strong early prefix head keeps the acceptance chain ALIVE deep into
+positions where a cheap late-family head pays off. No single-family
+static plan can express this: the heavy family dies late, the light
+family never survives the prefix. Routing composes them.
+
+Honesty notes (estate doctrine):
+- Planning uses the repo's own exact E[A_k] utility math; acceptance
+  telemetry is simulated-or-live EWMA, disclosed per cell in the receipt.
+- Planning is epsilon-greedy: a decaying exploration rate re-drafts
+  deeper windows so starved cells recover from unlucky early EWMA
+  (pure-greedy argmax locks in forever — observed live, fixed here).
+  Every exploration round is attested in the decision chain.
+- The planner also evaluates uniform single-head fallback plans each
+  round, so it can never lose (in modeled utility) to the static plan
+  of any one family: it subsumes them. The chosen mode is attested.
+- No speedup claim beyond modeled utility; no GPU kernel claim.
+- Receipts are content-free: no prompts, no tokens, no model weights.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import random as _random
+from typing import Callable, Dict, List, Optional, Tuple
+
+from szl_specdecode._adaptive import AdaptiveError
+from szl_specdecode.specrouter import (
+    DEFAULT_MIN_SAMPLES,
+    DraftHead,
+    SpecRouter,
+    _canonical,
+)
+
+PLANNER_VERSION = "szl.specrouter.attested/0.2.0"
+GENESIS = "0" * 64
+A_HAT_ALPHA = 0.20  # EWMA for the planner-level acceptance estimate
+MAX_CHAIN_RECORDS = 4096  # fail-closed bounded memory, not an unbounded ledger
+EXPLORATION_FLOOR = 0.02  # epsilon floor: never stop re-checking deep windows
+
+
+def _sha256_hex(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def _decision_digest(parent: str, decision: dict) -> str:
+    return _sha256_hex(parent + _canonical(decision))
+
+
+def verify_decision_chain(records: List[dict], genesis: str = GENESIS) -> Tuple[bool, str]:
+    """Fail-closed verifier for planner decision chains (AIR/Finest-AI style).
+
+    Recomputes every digest and parent link; any tamper or malformed record
+    fails the whole chain. Returns (ok, reason).
+    """
+    parent = genesis
+    for i, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            return False, f"RECORD_{i}_NOT_DICT"
+        for key in ("decision", "digest", "parent"):
+            if key not in rec:
+                return False, f"RECORD_{i}_MISSING_{key}"
+        if rec["parent"] != parent:
+            return False, f"RECORD_{i}_PARENT_MISMATCH"
+        if rec["digest"] != _decision_digest(rec["parent"], rec["decision"]):
+            return False, f"RECORD_{i}_DIGEST_MISMATCH"
+        parent = rec["digest"]
+    return True, "OK"
+
+
+class RoutedDraftPlanner:
+    """Per-round speculative decoding plan: WHICH head drafts WHICH position,
+    and HOW MANY positions to draft, both adaptive, with an attested
+    content-free receipt chain of every decision.
+
+    Heads propose; the verifier disposes. The planner only chooses the
+    (head, position, length) triple, so output distribution is unchanged.
+    """
+
+    def __init__(
+        self,
+        heads: List[DraftHead],
+        cost_verify: float = 1.0,
+        k_min: int = 1,
+        k_max: int = 8,
+        margin: float = 0.10,
+        seed: int = 0,
+    ):
+        if not heads:
+            raise ValueError("FAIL_CLOSED: planner requires at least one draft head")
+        if cost_verify < 0:
+            raise AdaptiveError("BAD_COST", "cost_verify must be >= 0")
+        if not 1 <= k_min <= k_max:
+            raise AdaptiveError("BAD_K_RANGE")
+        self.router = SpecRouter(heads, max_draft_len=k_max, margin=margin)
+        self.cost_verify = cost_verify
+        self.k_min = k_min
+        self.k_max = k_max
+        self.a_hat: Optional[float] = None  # planner-level EWMA of accepted/drafted
+        self.chain: List[dict] = []
+        self.chain_head = GENESIS
+        self.rounds_planned = 0
+        self.rounds_observed = 0
+        self.telemetry_refusals = 0
+        self.explored_rounds = 0
+        self.mode_counts: Dict[str, int] = {}
+        self._rng = _random.Random(seed)  # seeded: exploration is deterministic
+
+    # -- planning ---------------------------------------------------------
+
+    def _position_estimate(self, assignment: Dict[int, str], p: int) -> float:
+        """Per-position acceptance estimate: live telemetry if mature, else prior.
+
+        Fail-closed to the prior until the cell has enough samples. Uses the
+        router's prior-anchored posterior mean (v0.1.1 fix C) — the raw EWMA
+        is a noisy recent-window smoother, not a rate estimator."""
+        bandit = self.router.bandits[p]
+        hid = assignment.get(p)
+        if hid is None:
+            hid = bandit._prior_best()
+        head = self.router.heads[hid]
+        st = bandit.stats[hid]
+        return st.estimate(head.prior_at(p, self.k_max))
+
+    def _draft_cost(self, assignment: Dict[int, str], p: int) -> float:
+        """Draft cost of the head assigned to position p (prior-best if unassigned)."""
+        hid = assignment.get(p)
+        head = self.router.heads.get(hid)
+        if head is None:
+            head = self.router.heads[self.router.bandits[p]._prior_best()]
+        return head.cost_per_step
+
+    def _window_utility(
+        self, assignment: Dict[int, str], k: int
+    ) -> Tuple[float, float]:
+        """(a_hat, utility) for drafting the FIRST k positions of assignment.
+
+        utility = E_chain(k) / (sum of the k drafting costs + verify cost),
+        where E_chain(k) = sum_p prod_{q<=p} est_q is the EXACT expected
+        accepted-prefix length under the per-position estimates. For a
+        uniform estimate a this reduces exactly to the repo's own
+        E[A_k] = sum_{j=1..k} a^j — that machinery generalized to
+        per-position rates. The estimate is never diluted by tail
+        positions outside the draft window."""
+        est = [self._position_estimate(assignment, p) for p in range(k)]
+        a_hat = sum(est) / k
+        chain_expectation = 0.0
+        reach = 1.0
+        for e in est:
+            reach *= e
+            chain_expectation += reach
+        cost = sum(self._draft_cost(assignment, p) for p in range(k))
+        return a_hat, chain_expectation / (cost + self.cost_verify)
+
+    def _observed_frontier(self, assignment: Dict[int, str]) -> int:
+        """Deepest contiguous position with MATURE telemetry for its
+        assigned head (-1 if none). Greedy planning may extend only ONE
+        position beyond this frontier: committing draft cost deep into
+        never-verified cells on prior optimism alone is the cold-start
+        trap (measured live: a 10%-true regime planned k=3 because
+        unobserved deep cells kept their 0.80 priors). Exploration
+        rounds bypass the cap — the honest, attested way to buy the
+        missing data."""
+        frontier = -1
+        for p in range(self.k_max):
+            hid = assignment.get(p)
+            if hid is not None and self.router.bandits[p].stats[hid].n >= DEFAULT_MIN_SAMPLES:
+                frontier = p
+            else:
+                break
+        return frontier
+
+    def plan_round(self) -> dict:
+        """Joint adaptive plan: {'k', 'assignment', 'mode', 'explored',
+        'a_hat', 'cost_draft', 'utility'}.
+
+        Candidates each round (greedy, frontier-gated):
+        - ROUTED: the bandit assignment, k = argmax window utility;
+        - STATIC:<head>: each head uniformly across positions, best k.
+        The best candidate wins (ties -> routed), so the planner provably
+        subsumes every single-family static plan in modeled utility.
+        An epsilon-decay exploration schedule then occasionally re-drafts
+        a uniformly random window (bypassing the frontier cap) so starved
+        deep cells acquire real telemetry. Every choice, including
+        exploration, is attested in the chain.
+        """
+        assignment = self.router.route_round()
+        greedy_cap = min(self.k_max, self._observed_frontier(assignment) + 2)
+        best = None  # (utility, mode, k, a_hat, cost, assignment)
+        for k in range(self.k_min, greedy_cap + 1):
+            a_hat, utility = self._window_utility(assignment, k)
+            if best is None or utility > best[0]:
+                cost = sum(self._draft_cost(assignment, p) for p in range(k))
+                best = (utility, "routed", k, a_hat, cost, assignment)
+        for head in self.router.heads.values():
+            uniform = {p: head.head_id for p in range(self.k_max)}
+            for k in range(self.k_min, greedy_cap + 1):
+                est = [self._position_estimate(uniform, p) for p in range(k)]
+                a_hat = sum(est) / k
+                cost = head.cost_per_step * k
+                chain_expectation = 0.0
+                reach = 1.0
+                for e in est:
+                    reach *= e
+                    chain_expectation += reach
+                utility = chain_expectation / (cost + self.cost_verify)
+                if utility > best[0]:
+                    best = (utility, f"static:{head.head_id}", k, a_hat, cost, uniform)
+        utility, mode, k, a_hat, cost, chosen = best
+
+        # epsilon-decay exploration (deterministic, seeded, attested)
+        explored = False
+        eps = max(EXPLORATION_FLOOR, 1.0 / math.sqrt(self.rounds_planned + 1))
+        if self.k_max > self.k_min and self._rng.random() < eps:
+            k = self._rng.randint(self.k_min, self.k_max)
+            explored = True
+            a_hat, utility = self._window_utility(chosen, k)
+            cost = sum(self._draft_cost(chosen, p) for p in range(k))
+
+        decision = {
+            "spec": PLANNER_VERSION,
+            "round": self.rounds_planned,
+            "mode": mode,
+            "explored": explored,
+            "k": k,
+            "assignment": {str(p): chosen[p] for p in range(k)},
+            "a_hat": round(a_hat, 6),
+            "cost_draft": round(cost, 6),
+            "utility": round(utility, 8),
+        }
+        digest = _decision_digest(self.chain_head, decision)
+        self.chain.append({"parent": self.chain_head, "digest": digest, "decision": decision})
+        self.chain_head = digest
+        self.rounds_planned += 1
+        self.explored_rounds += 1 if explored else 0
+        self.mode_counts[mode] = self.mode_counts.get(mode, 0) + 1
+        if len(self.chain) > MAX_CHAIN_RECORDS:  # bounded: trim oldest, chain head intact
+            self.chain = self.chain[-MAX_CHAIN_RECORDS:]
+        return {
+            "k": k,
+            "assignment": dict(chosen),
+            "mode": mode,
+            "explored": explored,
+            "a_hat": a_hat,
+            "cost_draft": cost,
+            "utility": utility,
+        }
+
+    # -- observation ------------------------------------------------------
+
+    def observe_round(
+        self, plan: dict, drafted: Dict[int, int], accepted: Dict[int, int]
+    ) -> Dict[int, Tuple[bool, str]]:
+        """Feed verified acceptance for the positions actually REACHED by the
+        verification chain (the caller-declared `drafted` keys within the
+        planned window). Fail-closed. Positions planned but never reached
+        carry no verification outcome — they are not fed and not refused."""
+        k = plan["k"]
+        reached = [p for p in drafted if isinstance(p, int) and 0 <= p < k and max(0, drafted.get(p, 0)) > 0]
+        assignment = {p: plan["assignment"][p] for p in reached}
+        outcomes = self.router.observe_round(assignment, drafted, accepted)
+        d_total = sum(max(0, drafted.get(p, 0)) for p in reached)
+        a_total = sum(max(0, accepted.get(p, 0)) for p in reached)
+        if d_total > 0 and a_total <= d_total:
+            rate = a_total / d_total
+            self.a_hat = rate if self.a_hat is None else (1 - A_HAT_ALPHA) * self.a_hat + A_HAT_ALPHA * rate
+        else:
+            self.telemetry_refusals += 1
+        for p, (ok, _reason) in outcomes.items():
+            if not ok:
+                self.telemetry_refusals += 1
+        self.rounds_observed += 1
+        return outcomes
+
+    # -- attested receipt --------------------------------------------------
+
+    def receipt(self) -> dict:
+        """Content-free attested spec-decode receipt (no prompts, no tokens)."""
+        ok, reason = verify_decision_chain(self.chain, GENESIS)
+        body = {
+            "spec": PLANNER_VERSION,
+            "rounds_planned": self.rounds_planned,
+            "rounds_observed": self.rounds_observed,
+            "explored_rounds": self.explored_rounds,
+            "mode_counts": dict(self.mode_counts),
+            "a_hat": round(self.a_hat, 6) if self.a_hat is not None else None,
+            "chain_head": self.chain_head,
+            "chain_len": len(self.chain),
+            "chain_verified": ok,
+            "chain_verify_reason": reason,
+            "telemetry_refusals": self.telemetry_refusals,
+            "router_receipt": self.router.receipt(),
+        }
+        body["content_sha256"] = _sha256_hex(_canonical(body))
+        return body
+
+    def decision_chain(self) -> List[dict]:
+        """Full decision chain for external verification (content-free)."""
+        return json.loads(json.dumps(self.chain))  # deep copy, no live refs
+
+
+def simulate_planned(
+    planner: RoutedDraftPlanner,
+    accept_fn: Callable[[int, str, int], int],
+    rounds: int,
+) -> Dict[str, float]:
+    """Offline simulation with PARALLEL-DRAFT / SEQUENTIAL-VERIFY semantics
+    (the regime the repo's E[A_k] math models): all k planned positions are
+    drafted and PAID in parallel; the verifier walks them in order and
+    accepts the longest accepted prefix — position p counts only if every
+    earlier position accepted. Telemetry is fed back only for positions the
+    chain actually reached, so deep cells learn CONDITIONAL acceptance.
+
+    Returns accepted tokens, drafted tokens, and true draft cost
+    (per-position head costs + one verify per round).
+    """
+    total_accepted = 0
+    total_drafted = 0
+    total_cost = 0.0
+    for r in range(rounds):
+        plan = planner.plan_round()
+        k = plan["k"]
+        heads = planner.router.heads
+        drafted: Dict[int, int] = {}
+        accepted: Dict[int, int] = {}
+        chain_alive = True
+        for p in range(k):
+            total_drafted += 1
+            total_cost += heads[plan["assignment"][p]].cost_per_step
+            if not chain_alive:
+                continue  # paid (parallel draft) but never verified
+            a = accept_fn(p, plan["assignment"][p], r)
+            a = max(0, min(1, a))
+            drafted[p] = 1
+            accepted[p] = a
+            total_accepted += a
+            chain_alive = a == 1
+        total_cost += planner.cost_verify
+        planner.observe_round(plan, drafted, accepted)
+    return {
+        "accept_rate": total_accepted / max(1, total_drafted),
+        "accepted_tokens": total_accepted,
+        "drafted_tokens": total_drafted,
+        "draft_cost": total_cost,
+        "utility": total_accepted / max(1e-9, total_cost),
+    }

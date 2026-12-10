@@ -28,17 +28,62 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-SPECROUTER_VERSION = "szl.specrouter/0.1.0"
+SPECROUTER_VERSION = "szl.specrouter/0.1.1"
+# v0.1.1 (LAP182 repair of the merged v0.1.0, additive semantics fixes):
+# (A) route() now scores incumbents and challengers with the SAME
+#     cost-adjusted metric _prior_best() uses at initialization. v0.1.0
+#     compared raw scores here but cost-adjusted scores at init, so a
+#     challenger could flip a zero-telemetry incumbent on raw priors
+#     alone (observed live: p3 flipped light->heavy with n=0 in both
+#     cells). One metric everywhere; hysteresis unchanged.
+# (B) observe_round() iterates the positions the caller ASSIGNED, not
+#     range(max_draft_len). v0.1.0 manufactured a NO_ASSIGNMENT refusal
+#     for every undrafted position on every partial-assignment round
+#     (13,975 phantom refusals in one 2,000-round harness), polluting
+#     the receipt's refusal count. Undrafted positions are simply not
+#     observed; NO_ASSIGNMENT now fires only for an explicit None.
+# (C) The scoring estimate is now a PRIOR-ANCHORED POSTERIOR MEAN
+#     (sum + MIN_SAMPLES*prior) / (n + MIN_SAMPLES), not the raw EWMA.
+#     An EWMA at alpha=0.20 is a ~10-draw recent-window smoother with
+#     steady-state sd ~ 0.12 — measured live: a Bernoulli(0.85) cell
+#     wobbled to ewma 0.999 with n=1,171 while its true mean was 0.841.
+#     Feeding that noise into an argmax made draft length thrash and
+#     lock in. The posterior mean is unbiased, converges to the
+#     empirical rate, and stays exactly at the prior below MIN_SAMPLES
+#     (fail-closed doctrine unchanged). ewma_accept is kept in the
+#     receipt as a recency display only, never used for decisions.
+#     The old UCB exploration bonus (decaying with the cell's own n) is
+#     RETIRED: a challenger that is never drafted keeps n frozen, so its
+#     bonus never decayed and it could flip incumbents on thin data
+#     (observed live: light@p1 flipped in on a frozen n<=25 bonus).
+#     It is re-purposed as the bounded n==0 try-out of fix D below.
+# (D) Scheduled challenger probes: v0.1.0's noisy EWMA accidentally let
+#     challengers win rounds when the incumbent's EWMA dipped (its only
+#     discovery channel). With the stable posterior mean that channel is
+#     gone and the router was prior-trapped (measured: adaptive
+#     accept_rate 0.612 vs static 0.694 — WORSE than static). A score-
+#     bonus try-out was tried and REJECTED: it protects an unsampled
+#     INCUMBENT eternally (measured: an n=0 light incumbent at p0 held
+#     off a mature 0.89 heavy challenger forever because the bonus
+#     inflated the incumbent's own score). Instead: every
+#     PROBE_INTERVAL-th round, each position that has any telemetry
+#     routes its least-sampled challenger instead of the incumbent — a
+#     deterministic, bounded, receipt-counted probe that buys the
+#     challenger's data without disturbing switch bookkeeping. With zero
+#     telemetry the router stays strictly stationary at prior-best.
+# (lambda note) The cost tiebreaker lambda=0.15 is a heuristic on
+#     acceptance-vs-cost; it agrees with per-cost acceptance ratios for
+#     cost ratios in ~[0.5, 2] and is disclosed as an approximation
+#     outside that band.
 DEFAULT_MARGIN = 0.10  # challenger must beat incumbent by 10% to switch (no thrash)
 DEFAULT_SWITCH_STREAK = 3  # ...and must do it for 3 consecutive rounds (anti-thrash persistence)
-DEFAULT_EWMA_ALPHA = 0.20  # recency-weighted acceptance tracking
-DEFAULT_UCB_C = 0.70  # exploration coefficient
+DEFAULT_EWMA_ALPHA = 0.20  # recency display only (receipt); NOT used for decisions
 DEFAULT_MIN_SAMPLES = 8  # below this, prior (not telemetry) decides
+PROBE_INTERVAL = 16  # every N-th round: route immature challengers (data-gated)
 
 
 def _canonical(obj) -> str:
@@ -73,18 +118,26 @@ class DraftHead:
 
 @dataclass
 class HeadStats:
-    """EWMA acceptance telemetry for one (position, head) cell."""
+    """Acceptance telemetry for one (position, head) cell.
+
+    Decisions use the prior-anchored posterior mean `estimate(prior)`
+    (LAP182 fix C: the raw EWMA is a noisy ~10-draw smoother, not a rate
+    estimator). ewma_accept is retained as a recency display for the
+    receipt only."""
 
     n: int = 0
-    ewma_accept: float = 0.0
+    sum_accept: float = 0.0  # sum of per-round acceptance rates
+    ewma_accept: float = 0.0  # recency display only, never a decision input
     ewma_len: float = 0.0  # mean accepted tokens per draft round
     rejected_updates: int = 0  # fail-closed: corrupt telemetry refused count
 
-    def score(self, prior: float, ucb_c: float, total_n: int) -> float:
+    def estimate(self, prior: float) -> float:
+        """Acceptance estimate: exactly the prior below MIN_SAMPLES
+        (fail-closed), else the empirical mean shrunk to the prior by
+        MIN_SAMPLES pseudo-counts — unbiased, convergent, low-variance."""
         if self.n < DEFAULT_MIN_SAMPLES:
-            return prior  # fail-closed to prior until telemetry suffices
-        explore = ucb_c * math.sqrt(math.log(max(total_n, 2)) / self.n)
-        return self.ewma_accept + explore
+            return prior
+        return (self.sum_accept + DEFAULT_MIN_SAMPLES * prior) / (self.n + DEFAULT_MIN_SAMPLES)
 
 
 class PositionBandit:
@@ -108,20 +161,37 @@ class PositionBandit:
             key=lambda h: h.prior_at(self.position, 0) - 0.15 * (h.cost_per_step - 1.0),
         ).head_id
 
+    def _utility_score(self, hid: str) -> float:
+        """LAP182 fix A: ONE metric everywhere — the acceptance estimate
+        (posterior mean, or exactly the prior below MIN_SAMPLES) minus the
+        same cost tiebreaker _prior_best() applies. No optimism bonuses:
+        challenger discovery is a scheduled probe (fix D), not a score."""
+        st = self.stats[hid]
+        head = self.heads[hid]
+        return st.estimate(head.prior_at(self.position, 0)) - 0.15 * (head.cost_per_step - 1.0)
+
+    def _probe_head(self) -> Optional[str]:
+        """Least-sampled IMMATURE challenger (fix D). None if every
+        challenger is already mature (nothing left to learn — probes stop
+        at convergence, so steady-state routing carries zero probe cost)."""
+        candidates = [
+            hid for hid in self.stats
+            if hid != self.incumbent and self.stats[hid].n < DEFAULT_MIN_SAMPLES
+        ]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda hid: (self.stats[hid].n, -self._utility_score(hid)))
+
     def route(self) -> str:
         if self.incumbent is None:
             self.incumbent = self._prior_best()
             return self.incumbent
-        inc_score = self.stats[self.incumbent].score(
-            self.heads[self.incumbent].prior_at(self.position, 0),
-            DEFAULT_UCB_C,
-            self.total_n,
-        )
+        inc_score = self._utility_score(self.incumbent)
         best_challenger, best_score = None, -1.0
-        for hid, st in self.stats.items():
+        for hid in self.stats:
             if hid == self.incumbent:
                 continue
-            s = st.score(self.heads[hid].prior_at(self.position, 0), DEFAULT_UCB_C, self.total_n)
+            s = self._utility_score(hid)
             if s > best_score:
                 best_challenger, best_score = hid, s
         # incumbent-retention hysteresis: challenger must beat by margin,
@@ -149,6 +219,7 @@ class PositionBandit:
         rate = accepted / drafted
         st = self.stats[head_id]
         st.n += 1
+        st.sum_accept += rate
         st.ewma_accept = (
             rate if st.n == 1 else (1 - DEFAULT_EWMA_ALPHA) * st.ewma_accept + DEFAULT_EWMA_ALPHA * rate
         )
@@ -182,17 +253,57 @@ class SpecRouter:
         self.max_draft_len = max_draft_len
         self.bandits = {p: PositionBandit(p, heads, margin) for p in range(max_draft_len)}
         self.refusals: List[str] = []
+        self._rounds = 0
+        self.probe_rounds = 0
 
     def route_round(self) -> Dict[int, str]:
-        """Assignment for the next draft round: position -> head_id."""
-        return {p: self.bandits[p].route() for p in range(self.max_draft_len)}
+        """Assignment for the next draft round: position -> head_id.
+
+        Every PROBE_INTERVAL-th round (counting from 1), each position
+        with any telemetry routes its least-sampled CHALLENGER instead of
+        its incumbent (fix D: bounded deterministic discovery). Probes
+        do not touch switch bookkeeping; the incumbent resumes next
+        round. With zero telemetry everywhere, routing is stationary at
+        prior-best."""
+        probe = self._rounds > 0 and self._rounds % PROBE_INTERVAL == 0
+        assignment: Dict[int, str] = {}
+        probed_any = False
+        for p in range(self.max_draft_len):
+            bandit = self.bandits[p]
+            if probe and bandit.total_n > 0 and bandit.incumbent is not None:
+                head = bandit._probe_head()
+                if head is not None:
+                    assignment[p] = head
+                    probed_any = True
+                    continue
+            assignment[p] = bandit.route()
+        self._rounds += 1
+        if probed_any:
+            self.probe_rounds += 1
+        return assignment
 
     def observe_round(
         self, assignment: Dict[int, str], drafted: Dict[int, int], accepted: Dict[int, int]
     ) -> Dict[int, Tuple[bool, str]]:
-        """Feed verified acceptance back. Fail-closed per cell."""
+        """Feed verified acceptance back for the positions the caller
+        ASSIGNED this round. Fail-closed per cell.
+
+        LAP182 fix B: iterates assignment, not range(max_draft_len).
+        Positions absent from the assignment were not drafted this round
+        and are not observed — v0.1.0 manufactured a NO_ASSIGNMENT
+        refusal for each of them on every partial round (phantom
+        refusals polluting the receipt). NO_ASSIGNMENT now fires only
+        for an assignment entry whose head is explicitly None."""
         outcomes: Dict[int, Tuple[bool, str]] = {}
-        for p in range(self.max_draft_len):
+        for p in sorted(assignment):
+            if not isinstance(p, int) or isinstance(p, bool):
+                outcomes[p] = (False, "BAD_POSITION")
+                self.refusals.append(f"{p!r}:BAD_POSITION")
+                continue
+            if not 0 <= p < self.max_draft_len:
+                outcomes[p] = (False, "POSITION_OUT_OF_RANGE")
+                self.refusals.append(f"p{p}:POSITION_OUT_OF_RANGE")
+                continue
             hid = assignment.get(p)
             if hid is None:
                 outcomes[p] = (False, "NO_ASSIGNMENT")
@@ -222,6 +333,7 @@ class SpecRouter:
                     "stats": {
                         hid: {
                             "n": st.n,
+                            "sum_accept": round(st.sum_accept, 6),
                             "ewma_accept": round(st.ewma_accept, 6),
                             "ewma_len": round(st.ewma_len, 6),
                             "rejected_updates": st.rejected_updates,
@@ -233,6 +345,7 @@ class SpecRouter:
                 for p, b in self.bandits.items()
             },
             "refusals": len(self.refusals),
+            "probe_rounds": self.probe_rounds,
         }
         body["content_sha256"] = _sha256({k: v for k, v in body.items()})
         body["emitted_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(0))  # deterministic
