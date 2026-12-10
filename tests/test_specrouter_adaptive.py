@@ -14,6 +14,7 @@ which is a different (parallel-accept) regime and inflated deep-k numbers;
 that defect is disclosed in the PR and fixed here.
 """
 
+import json
 import random
 import sys
 import unittest
@@ -150,7 +151,7 @@ class PlannerTests(unittest.TestCase):
         blob = repr(rec) + repr(pl.decision_chain())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: {banned!r}")
-        self.assertEqual(rec["spec"], "szl.specrouter.attested/0.2.3")
+        self.assertEqual(rec["spec"], "szl.specrouter.attested/0.2.4")
         self.assertEqual(rec["rounds_planned"], rec["rounds_observed"])
         self.assertGreaterEqual(rec["explored_rounds"], 0)
         self.assertIn("mode_counts", rec)
@@ -456,6 +457,87 @@ class PlannerTests(unittest.TestCase):
         # disabling challenger switching forever).
         with self.assertRaises(ValueError):
             RoutedDraftPlanner([HEAVY], margin=float("nan"))
+
+
+    def test_json_roundtripped_plan_observes(self):
+        """v0.2.4 (LAP183 kimi-v4b V4-1): the attested decision chain
+        stores plan assignment keys as strings, so a plan recovered from
+        its own JSON (`json.loads(json.dumps(plan))`) has "0"-style keys.
+        v0.2.3 refused that as PLAN_MALFORMED — the chain could not
+        observe its own attested plans. Canonical int or exact
+        decimal-string keys must observe; bool, float-string ("01",
+        "1.0", " 1"), duplicate, or non-scalar keys must still refuse."""
+        pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0)
+        plan = pl.plan_round()  # eps=1.0 on round 0: explored plan, k >= 1
+        rt = json.loads(json.dumps(plan))  # assignment keys are now str
+        self.assertTrue(all(isinstance(key, str) for key in rt["assignment"]))
+        out = pl.observe_round(rt, {0: 1, 1: 1}, {0: 1, 1: 1})
+        self.assertEqual(
+            pl.telemetry_refusals, 0,
+            f"a JSON-round-tripped plan must observe, not refuse: {out}",
+        )
+        # non-canonical / dangerous keys still fail closed
+        bad = dict(plan, assignment={"01": "heavy-early"})
+        pl.observe_round(bad, {0: 1}, {0: 1})
+        self.assertEqual(pl.refusal_reason_counts.get("PLAN_MALFORMED_REFUSED"), 1)
+        bad = dict(plan, assignment={"0": "heavy-early", 0: "light-late"})  # duplicate
+        pl.observe_round(bad, {0: 1}, {0: 1})
+        self.assertEqual(pl.refusal_reason_counts.get("PLAN_MALFORMED_REFUSED"), 2)
+        bad = dict(plan, assignment={True: "heavy-early"})
+        pl.observe_round(bad, {0: 1}, {0: 1})
+        self.assertEqual(pl.refusal_reason_counts.get("PLAN_MALFORMED_REFUSED"), 3)
+
+    def test_missing_accepted_refused_not_crash(self):
+        """v0.2.4 (LAP183 kimi-v4b V4-2): a reached position missing from
+        `accepted` was `.get(p, 0)`-validated then KeyErrored in the
+        a_total aggregation AFTER the router had already ingested the
+        clean cells. Now: MALFORMED_ACCEPTED_REFUSED, round voided, and
+        NO router mutation (the KeyError happened post-router)."""
+        pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0)
+        plan = pl.plan_round()
+        k = plan["k"]
+        drafted = {p: 1 for p in range(k)}
+        accepted = {p: 1 for p in range(k - 1)}  # last reached position missing
+        out = pl.observe_round(plan, drafted, accepted)
+        self.assertIn((False, "MALFORMED_ACCEPTED_REFUSED"), list(out.values()))
+        self.assertEqual(pl.telemetry_refusals, 1)
+        self.assertEqual(pl.voided_rounds, 1)
+        self.assertIsNone(pl.a_hat, "voided round must not touch a_hat")
+        for p in range(k):
+            for hid in ("heavy-early", "light-late"):
+                st = pl.router.bandits[p].stats[hid]
+                self.assertEqual(st.n, 0, f"no ingestion at p{p}/{hid}")
+        # empty accepted for a fully reached plan: every position refused
+        pl2 = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0)
+        plan2 = pl2.plan_round()
+        out2 = pl2.observe_round(plan2, {p: 1 for p in range(plan2["k"])}, {})
+        self.assertEqual(pl2.telemetry_refusals, plan2["k"])
+        self.assertEqual(
+            pl2.refusal_reason_counts.get("MALFORMED_ACCEPTED_REFUSED"), plan2["k"]
+        )
+        self.assertIsNone(pl2.a_hat)
+
+    def test_planner_fractional_counts_refused(self):
+        """v0.2.4 (LAP183 kimi-v4b V4-4): fractional token counts must be
+        refused at the planner boundary too, never ingested by the
+        router underneath."""
+        pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0)
+        plan = pl.plan_round()
+        k = plan["k"]
+        drafted = {p: 1 for p in range(k)}
+        accepted_frac = {p: 0.5 for p in range(k)}
+        pl.observe_round(plan, drafted, accepted_frac)
+        self.assertEqual(
+            pl.refusal_reason_counts.get("MALFORMED_ACCEPTED_REFUSED"), k
+        )
+        for p in range(k):
+            for hid in ("heavy-early", "light-late"):
+                self.assertEqual(pl.router.bandits[p].stats[hid].n, 0)
+        # and a clean integer round after the refusal ingests normally
+        clean = pl.plan_round()
+        pl.observe_round(clean, {0: 1}, {0: 1})
+        self.assertEqual(pl.telemetry_refusals, k)  # unchanged by clean round
+        self.assertIsNotNone(pl.a_hat)
 
 
 if __name__ == "__main__":

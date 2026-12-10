@@ -150,7 +150,7 @@ class SpecRouterTests(unittest.TestCase):
         blob = repr(r1.receipt())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: found {banned!r}")
-        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.4")
+        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.5")
 
     def test_update_rejected_increments_per_cell(self):
         r = SpecRouter([HEAVY, LIGHT])
@@ -341,6 +341,66 @@ class SpecRouterTests(unittest.TestCase):
             SpecRouter([HEAVY], max_draft_len=True)
         with self.assertRaises(ValueError):
             SpecRouter([HEAVY], max_draft_len=0)
+
+
+    def test_router_fractional_counts_refused(self):
+        """v0.1.5 (LAP183 kimi-v4b V4-4): token counts are INTEGERS by
+        contract — v0.1.4 silently ingested fractional counts (0.5, 1.0,
+        2.0) and let non-token semantics poison rate estimates."""
+        r = SpecRouter([HEAVY, LIGHT])
+        r.observe_round({0: "heavy-early"}, {0: 1}, {0: 1})  # seed
+        st = r.bandits[0].stats["heavy-early"]
+        n_before, rej_before = st.n, st.rejected_updates
+        for bad in (0.5, 1.0, 2.0, float("nan")):
+            out = r.observe_round({0: "heavy-early"}, {0: bad}, {0: 1})
+            self.assertFalse(out[0][0], f"fractional drafted {bad!r} must be refused")
+            self.assertEqual(out[0][1], "MALFORMED_TELEMETRY_REFUSED")
+            out = r.observe_round({0: "heavy-early"}, {0: 1}, {0: bad})
+            self.assertEqual(out[0][1], "MALFORMED_TELEMETRY_REFUSED")
+        self.assertEqual(st.n, n_before, "fractional counts must never be ingested")
+        self.assertEqual(st.rejected_updates, rej_before + 8)
+        # int 1 stays valid (bool is NOT an int here: True rejected above)
+        out = r.observe_round({0: "heavy-early"}, {0: 1}, {0: 1})
+        self.assertTrue(out[0][0])
+        self.assertEqual(st.n, n_before + 1)
+
+    def test_observe_round_transactional_no_partial_ingestion(self):
+        """v0.1.5 (LAP183 kimi-v4b V4-3): v0.1.4 mutated cells
+        sequentially, so a round whose SECOND cell was corrupt had
+        already ingested its FIRST cell — partial ingestion. Round
+        updates must be all-or-nothing: one bad cell refuses the whole
+        round, no estimate anywhere mutates, yet the per-head refusal
+        COUNTER still records the refused cell."""
+        r = SpecRouter([HEAVY, LIGHT])
+        out = r.observe_round(
+            {0: "heavy-early", 1: "heavy-early"},
+            {0: 1, 1: 1},
+            {0: 1, 1: 2},  # p1 corrupt: accepted > drafted
+        )
+        self.assertFalse(out[0][0], "clean cell of a refused round is not ingested")
+        self.assertEqual(
+            out[0][1], "VALID_BUT_ROUND_VOIDED",
+            "a non-ingested cell must not report OK (manufactured green)",
+        )
+        self.assertFalse(out[1][0])
+        self.assertEqual(out[1][1], "CORRUPT_TELEMETRY_REFUSED")
+        for p in range(2):
+            for h in ("heavy-early", "light-late"):
+                st = r.bandits[p].stats[h]
+                self.assertEqual(st.n, 0, f"no partial ingestion at p{p}/{h}")
+                self.assertEqual(st.sum_accept, 0.0, f"no estimate mutation at p{p}/{h}")
+        # the corrupt cell's refusal is still COUNTED per-head
+        self.assertEqual(
+            r.bandits[1].stats["heavy-early"].rejected_updates, 1,
+            "refusal counter records the refused cell even transactionally",
+        )
+        # and the clean rerun ingests both cells (all-or-nothing commits)
+        out = r.observe_round(
+            {0: "heavy-early", 1: "heavy-early"}, {0: 1, 1: 1}, {0: 1, 1: 1}
+        )
+        self.assertTrue(all(ok for ok, _ in out.values()))
+        self.assertEqual(r.bandits[0].stats["heavy-early"].n, 1)
+        self.assertEqual(r.bandits[1].stats["heavy-early"].n, 1)
 
 
 if __name__ == "__main__":

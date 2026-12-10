@@ -93,6 +93,20 @@ LAP183 v0.2.3 (kimi-v3 re-audit; NO_GO/5, all 5 accepted):
   per round with any refusal, regardless of what the round carried.
   The old code added the void to telemetry_refusals only when the round
   had ingestable cells, making counts non-comparable across rounds.
+
+LAP183 v0.2.4 (kimi-v4b re-audit; NO_GO/4, all 4 accepted):
+- V4-1: plan assignment keys are CANONICALIZED — int positions or their
+  exact decimal string forms (the attested chain stores string keys, so
+  a JSON-round-tripped plan must observe, not refuse). Bools, duplicate
+  canonical keys (0 and "0" together), and non-canonical forms are
+  PLAN_MALFORMED_REFUSED.
+- V4-2: a reached position MISSING from `accepted` is now a refusal —
+  v0.2.3 validated it as .get(p, 0) and then crashed with KeyError in
+  the a_total aggregation, leaving router state mutated mid-round.
+  Per-cell values are resolved ONCE into canonical dicts used for both
+  router ingestion and aggregation.
+- V4-4: counts are integer token counts — fractional counts are
+  MALFORMED (matched in the router's v0.1.5 validator).
 """
 
 from __future__ import annotations
@@ -111,7 +125,7 @@ from szl_specdecode.specrouter import (
     _canonical,
 )
 
-PLANNER_VERSION = "szl.specrouter.attested/0.2.3"
+PLANNER_VERSION = "szl.specrouter.attested/0.2.4"
 GENESIS = "0" * 64
 A_HAT_ALPHA = 0.20  # EWMA for the planner-level acceptance estimate
 MAX_CHAIN_RECORDS = 4096  # fail-closed bounded memory, not an unbounded ledger
@@ -397,7 +411,14 @@ class RoutedDraftPlanner:
         and every reached position's assignment must name a REGISTERED
         head; violations are PLAN_MALFORMED_REFUSED and never reach the
         router (an unknown head was previously misreported as a
-        cell-level telemetry refusal)."""
+        cell-level telemetry refusal).
+
+        v0.2.4 (kimi-v4b): plan assignment keys are canonicalized — int
+        positions or their exact decimal string forms (the attested chain
+        stores str keys, so a JSON-round-tripped plan must observe, not
+        refuse). A reached position MISSING from `accepted` is a refusal
+        (v0.2.3 crashed with KeyError after mutating router state).
+        Counts are integer token counts (V4-4)."""
         def _refuse(reason: str) -> None:
             self.telemetry_refusals += 1
             self.refusal_reason_counts[reason] = self.refusal_reason_counts.get(reason, 0) + 1
@@ -419,8 +440,31 @@ class RoutedDraftPlanner:
             self.voided_rounds += 1
             self.rounds_observed += 1
             return {}
+        # V4-1: canonicalize assignment keys (int or exact decimal string)
+        canon: Dict[int, str] = {}
+        plan_canonical = True
+        for key, hid in plan_assignment.items():
+            if isinstance(key, bool):
+                pos = None
+            elif isinstance(key, int):
+                pos = key
+            elif isinstance(key, str) and key.isdigit() and str(int(key)) == key:
+                pos = int(key)
+            else:
+                pos = None
+            if pos is None or pos in canon:
+                plan_canonical = False
+                break
+            canon[pos] = hid  # type: ignore[assignment]
+        if not plan_canonical:
+            _refuse("PLAN_MALFORMED_REFUSED")
+            self.voided_rounds += 1
+            self.rounds_observed += 1
+            return {}
         out: Dict[int, Tuple[bool, str]] = {}
         reached: List[int] = []
+        cell_d: Dict[int, int] = {}
+        cell_a: Dict[int, int] = {}
         refused = False
         for p in drafted:
             if isinstance(p, bool) or not isinstance(p, int):
@@ -430,15 +474,20 @@ class RoutedDraftPlanner:
             if not 0 <= p < k:
                 continue  # outside this plan's window: not observed, not a refusal
             d = drafted[p]
-            if isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(d) or d < 0:
+            if isinstance(d, bool) or not isinstance(d, int) or d < 0:
                 _refuse("MALFORMED_DRAFTED_REFUSED")
                 refused = True
                 out[p] = (False, "MALFORMED_DRAFTED_REFUSED")
                 continue
             if d == 0:
                 continue  # chain never reached p: not observed, not a refusal
-            a = accepted.get(p, 0)
-            if isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or a < 0:
+            if p not in accepted:  # V4-2: missing outcome is a refusal, not a silent 0
+                _refuse("MALFORMED_ACCEPTED_REFUSED")
+                refused = True
+                out[p] = (False, "MALFORMED_ACCEPTED_REFUSED")
+                continue
+            a = accepted[p]
+            if isinstance(a, bool) or not isinstance(a, int) or a < 0:
                 _refuse("MALFORMED_ACCEPTED_REFUSED")
                 refused = True
                 out[p] = (False, "MALFORMED_ACCEPTED_REFUSED")
@@ -449,6 +498,8 @@ class RoutedDraftPlanner:
                 out[p] = (False, "CORRUPT_TELEMETRY_REFUSED")
                 continue
             reached.append(p)
+            cell_d[p] = d
+            cell_a[p] = a
         if refused:
             # F2/F7: any refusal voids the whole round — nothing reaches
             # the router or a_hat.
@@ -458,22 +509,22 @@ class RoutedDraftPlanner:
             self.rounds_observed += 1
             return out
         # V3-2: plan semantic validation before anything reaches the router
-        if any(p not in plan_assignment for p in reached) or any(
-            not isinstance(plan_assignment[p], str) or plan_assignment[p] not in self.router.heads
+        if any(p not in canon for p in reached) or any(
+            not isinstance(canon[p], str) or canon[p] not in self.router.heads
             for p in reached
         ):
             _refuse("PLAN_MALFORMED_REFUSED")
             self.voided_rounds += 1
             self.rounds_observed += 1
             return {p: (False, "PLAN_MALFORMED_REFUSED") for p in reached}
-        assignment = {p: plan_assignment[p] for p in reached}
-        outcomes = self.router.observe_round(assignment, drafted, accepted)
+        assignment = {p: canon[p] for p in reached}
+        outcomes = self.router.observe_round(assignment, cell_d, cell_a)
         out.update(outcomes)
         # F2: aggregate only router-validated cells; a refused cell voids
         # the whole round's planner-level update (fail-closed).
         all_ok = all(ok for ok, _ in outcomes.values())
-        d_total = sum(drafted[p] for p in reached)
-        a_total = sum(accepted[p] for p in reached)
+        d_total = sum(cell_d[p] for p in reached)
+        a_total = sum(cell_a[p] for p in reached)
         if reached and all_ok and a_total <= d_total:
             rate = a_total / d_total
             self.a_hat = rate if self.a_hat is None else (1 - A_HAT_ALPHA) * self.a_hat + A_HAT_ALPHA * rate

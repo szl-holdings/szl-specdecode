@@ -33,7 +33,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-SPECROUTER_VERSION = "szl.specrouter/0.1.4"
+SPECROUTER_VERSION = "szl.specrouter/0.1.5"
 # v0.1.1 (LAP182 repair of the merged v0.1.0, additive semantics fixes):
 # (A) route() now scores incumbents and challengers with the SAME
 #     cost-adjusted metric _prior_best() uses at initialization. v0.1.0
@@ -105,6 +105,12 @@ SPECROUTER_VERSION = "szl.specrouter/0.1.4"
 # v0.1.4 (LAP183 kimi-v3 V3-4): SpecRouter constructor validates margin
 # (finite, non-bool, >= 0 — NaN silently disabled challenger switching)
 # and max_draft_len (int >= 1 — bool/float crashed later in range()).
+# v0.1.5 (LAP183 kimi-v4 V4-3/V4-4): observe_round is TRANSACTIONAL —
+# every assigned cell is preflight-validated BEFORE any HeadStats
+# mutates, so a round with one refused cell ingests NOTHING (v0.1.4
+# mutated earlier cells before a later refusal). Counts must be
+# non-bool INTEGERS (token counts; 0.5-token telemetry was silently
+# accepted and poisoned rate estimates with non-token semantics).
 DEFAULT_MARGIN = 0.10  # challenger must beat incumbent by 10% to switch (no thrash)
 DEFAULT_SWITCH_STREAK = 3  # ...and must do it for 3 consecutive rounds (anti-thrash persistence)
 DEFAULT_EWMA_ALPHA = 0.20  # recency display only (receipt); NOT used for decisions
@@ -251,24 +257,34 @@ class PositionBandit:
             self._pending, self._pending_wins = None, 0
         return self.incumbent
 
-    def update(self, head_id: str, drafted: int, accepted: int) -> Tuple[bool, str]:
-        """Fail-closed telemetry update. Returns (accepted_update, reason).
-
-        LAP183 v0.1.3 (kimi-v2 N1): type and finiteness validation BEFORE
-        any comparison — v0.1.2 raised TypeError on a string count and
-        INGESTED NaN/inf samples (NaN < 0 is False, NaN > d is False), so
-        a non-finite sample poisoned sum_accept/ewma permanently."""
+    def _validate(self, head_id: str, drafted: int, accepted: int) -> Tuple[bool, str]:
+        """Non-mutating validation (kimi-v4 V4-3 preflight mirror of
+        update). Counts are TOKEN COUNTS: non-bool integers only
+        (V4-4 — v0.1.4 silently accepted 0.5-token telemetry and let
+        non-token semantics poison rate estimates)."""
         if head_id not in self.stats:
             return False, f"UNKNOWN_HEAD:{head_id}"
         if (
-            isinstance(drafted, bool) or not isinstance(drafted, (int, float)) or not math.isfinite(drafted)
-            or isinstance(accepted, bool) or not isinstance(accepted, (int, float)) or not math.isfinite(accepted)
+            isinstance(drafted, bool) or not isinstance(drafted, int)
+            or isinstance(accepted, bool) or not isinstance(accepted, int)
         ):
-            self.stats[head_id].rejected_updates += 1
             return False, "MALFORMED_TELEMETRY_REFUSED"
         if drafted < 0 or accepted < 0 or accepted > drafted or drafted == 0:
-            self.stats[head_id].rejected_updates += 1
             return False, "CORRUPT_TELEMETRY_REFUSED"
+        return True, "OK"
+
+    def update(self, head_id: str, drafted: int, accepted: int) -> Tuple[bool, str]:
+        """Fail-closed telemetry update. Returns (accepted_update, reason).
+
+        LAP183 v0.1.3 (kimi-v2 N1): type validation BEFORE any
+        comparison — v0.1.2 raised TypeError on a string count and
+        INGESTED NaN/inf samples (NaN < 0 is False, NaN > d is False),
+        so a non-finite sample poisoned sum_accept/ewma permanently.
+        v0.1.5 (kimi-v4 V4-4): integer token counts only."""
+        ok, reason = self._validate(head_id, drafted, accepted)
+        if not ok:
+            self.stats[head_id].rejected_updates += 1
+            return ok, reason
         rate = accepted / drafted
         st = self.stats[head_id]
         st.n += 1
@@ -359,9 +375,15 @@ class SpecRouter:
         and are not observed — v0.1.0 manufactured a NO_ASSIGNMENT
         refusal for each of them on every partial round (phantom
         refusals polluting the receipt). NO_ASSIGNMENT now fires only
-        for an assignment entry whose head is explicitly None."""
+        for an assignment entry whose head is explicitly None.
+
+        LAP183 v0.1.5 (kimi-v4 V4-3): TRANSACTIONAL — every assigned cell
+        is preflight-validated BEFORE any HeadStats mutates. A round
+        with one refused cell ingests NOTHING (v0.1.4 mutated earlier
+        cells in sorted order before a later cell's refusal)."""
         outcomes: Dict[int, Tuple[bool, str]] = {}
-        for p in sorted(assignment):
+        cells: List[Tuple[int, str, int, int]] = []
+        for p in sorted(assignment, key=lambda x: (isinstance(x, (str, bytes)), x)):
             if not isinstance(p, int) or isinstance(p, bool):
                 outcomes[p] = (False, "BAD_POSITION")
                 self.refusals.append(f"{p!r}:BAD_POSITION")
@@ -375,11 +397,30 @@ class SpecRouter:
                 outcomes[p] = (False, "NO_ASSIGNMENT")
                 self.refusals.append(f"p{p}:NO_ASSIGNMENT")
                 continue
-            d = drafted.get(p, 0)
-            a = accepted.get(p, 0)
-            ok, reason = self.bandits[p].update(hid, d, a)
-            if not ok:
+            cells.append((p, hid, drafted.get(p, 0), accepted.get(p, 0)))
+        preflight = [(p, hid, d, a, *self.bandits[p]._validate(hid, d, a))
+                     for p, hid, d, a in cells]
+        if any(not ok for _, _, _, _, ok, _ in preflight):
+            # all-or-nothing: refuse the round without mutating any
+            # ESTIMATE (n, sum_accept, ewma). rejected_updates is a
+            # refusal COUNTER, not an estimate — it still increments per
+            # refused cell so the per-head fail-closed observability the
+            # v0.1.3 rail asserts survives the transactional rewrite.
+            # A preflight-OK cell is NOT ingested either; reporting
+            # (True, "OK") for it would be manufactured green, so it
+            # returns VALID_BUT_ROUND_VOIDED (planner N2 doctrine).
+            for p, hid, d, a, ok, reason in preflight:
+                if ok:
+                    outcomes[p] = (False, "VALID_BUT_ROUND_VOIDED")
+                    continue
+                outcomes[p] = (False, reason)
                 self.refusals.append(f"p{p}:{reason}")
+                st = self.bandits[p].stats.get(hid)
+                if st is not None:
+                    st.rejected_updates += 1
+            return outcomes
+        for p, hid, d, a in cells:
+            ok, reason = self.bandits[p].update(hid, d, a)
             outcomes[p] = (ok, reason)
         return outcomes
 
