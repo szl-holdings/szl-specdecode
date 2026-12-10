@@ -39,6 +39,15 @@ from szl_specdecode.hsm_plan import (
 DOMAIN = b"szl.specdecode.route-plan.v1"
 PLANNER_VERSION = "route-plan/1"
 
+# Child planners cap the seed at 256 chars (hsm_plan).
+# _child_seed adds up to 36 chars of overhead for policy
+# "bernoulli_route", depth "16", route "hsgd_detach":
+# "route|" + seed + "|" + policy + "|" + depth + "|" + route.
+# Seeds beyond this budget are rejected up front so the
+# planner never accepts a seed its own children must reject
+# (lap121 review, mistral finding).
+MAX_SEED_LEN = 220
+
 ROUTES = ("hsgd_detach", "hsm_mix")
 POLICIES = ("paper_split", "bernoulli_route")
 STATUS_PLANNED = "PLANNED"
@@ -108,7 +117,7 @@ def _validate_common(request) -> dict:
     if (isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= 16):
         raise RouteHold("MTP_STEPS_INVALID")
     seed = request.get("seed")
-    if (not isinstance(seed, str) or not 1 <= len(seed) <= 256
+    if (not isinstance(seed, str) or not 1 <= len(seed) <= MAX_SEED_LEN
             or seed != seed.strip()):
         raise RouteHold("SEED_INVALID")
     p = request.get("detach_probability")
@@ -133,7 +142,7 @@ def _route_decisions(request, base) -> list:
         if (isinstance(sp, bool) or not isinstance(sp, int)
                 or not 1 <= sp <= k - 1):
             raise RouteHold("SPLIT_POINT_INVALID")
-        if request.get("p_hsm") is not None:
+        if "p_hsm" in request:
             raise RouteHold("P_HSM_UNEXPECTED")
         for j in range(1, k + 1):
             decisions.append({
@@ -143,7 +152,7 @@ def _route_decisions(request, base) -> list:
                 "basis": "fixed_split"})
         return decisions
     # bernoulli_route
-    if request.get("split_point") is not None:
+    if "split_point" in request:
         raise RouteHold("SPLIT_POINT_UNEXPECTED")
     p_hsm = request.get("p_hsm")
     if (isinstance(p_hsm, bool) or not isinstance(p_hsm, (int, float))
@@ -186,6 +195,11 @@ def _sub_plan(route, base, policy, depth) -> dict:
                 "depths": [depth],
             })
     except PlanHold:
+        raise RouteHold("CHILD_PLAN_FAILED")
+    except Exception:
+        # Fail-closed: any child failure, not just PlanHold,
+        # must surface as a domain hold with a reason code
+        # (lap121 review, kimi finding).
         raise RouteHold("CHILD_PLAN_FAILED")
     raise RouteHold("ROUTE_UNKNOWN")
 
