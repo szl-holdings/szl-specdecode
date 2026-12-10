@@ -24,10 +24,12 @@ from hashlib import sha3_256
 
 from szl_specdecode.hsm_plan import (
     CANONICAL_AL_DEFINITION,
+    PlanHold,
     plan_hsgd,
     plan_hsm,
 )
 from szl_specdecode.route_plan import (
+    MAX_SEED_LEN as ROUTE_MAX_SEED_LEN,
     PLANNER_VERSION,
     plan_position_route,
 )
@@ -36,6 +38,13 @@ DOMAIN = b"szl.specdecode.route-counterfactual.v1"
 STATUS = "MANIFEST_PLANNED"
 NOT_RUN = "NOT_RUN"
 DERIVED_SEED_SUFFIXES = ("#s1", "#s2", "#s3")
+# plan_position_route caps seeds at ROUTE_MAX_SEED_LEN (its
+# own child-seed overhead budget). The bernoulli sensitivity
+# replays append up to 3 suffix chars before calling
+# plan_position_route, so the base seed must leave that
+# budget free: overflow seeds are rejected up front instead
+# of crashing mid-build (lap121 review, mistral finding).
+MAX_SEED_LEN = ROUTE_MAX_SEED_LEN - 3
 
 
 class CounterfactualHold(ValueError):
@@ -73,7 +82,7 @@ def _validate(request) -> dict:
     if (isinstance(k, bool) or not isinstance(k, int) or not 2 <= k <= 16):
         raise CounterfactualHold("MTP_STEPS_INVALID")
     seed = request.get("seed")
-    if (not isinstance(seed, str) or not 1 <= len(seed) <= 256
+    if (not isinstance(seed, str) or not 1 <= len(seed) <= MAX_SEED_LEN
             or seed != seed.strip()):
         raise CounterfactualHold("SEED_INVALID")
     sp = request.get("split_point")
@@ -124,20 +133,28 @@ def _joint_arm(base) -> dict:
     """Paper-style combined-training silhouette: HSM and HSGD applied
     jointly at all depths (the paper's combined experiment trains both
     methods together; it does not route). Symbolic only."""
-    hsm_full = plan_hsm({
-        "token_count": base["token_count"],
-        "mtp_steps": base["mtp_steps"],
-        "seed": base["seed"],
-        "flavor": "uniform",
-        "depths": list(range(1, base["mtp_steps"] + 1)),
-    })
-    hsgd_full = plan_hsgd({
-        "token_count": base["token_count"],
-        "mtp_steps": base["mtp_steps"],
-        "seed": base["seed"],
-        "detach_probability": base["detach_probability"],
-        "depths": list(range(1, base["mtp_steps"] + 1)),
-    })
+    try:
+        hsm_full = plan_hsm({
+            "token_count": base["token_count"],
+            "mtp_steps": base["mtp_steps"],
+            "seed": base["seed"],
+            "flavor": "uniform",
+            "depths": list(range(1, base["mtp_steps"] + 1)),
+        })
+        hsgd_full = plan_hsgd({
+            "token_count": base["token_count"],
+            "mtp_steps": base["mtp_steps"],
+            "seed": base["seed"],
+            "detach_probability": base["detach_probability"],
+            "depths": list(range(1, base["mtp_steps"] + 1)),
+        })
+    except PlanHold:
+        # Fail-closed: child failures surface as
+        # CounterfactualHold reason codes, never raw PlanHold
+        # (lap121 review, mistral finding).
+        raise CounterfactualHold("CHILD_PLAN_FAILED")
+    except Exception:
+        raise CounterfactualHold("CHILD_PLAN_FAILED")
     return {
         "arm": "paper_combined_joint",
         "description": (
