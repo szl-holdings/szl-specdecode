@@ -102,11 +102,13 @@ class PlannerTests(unittest.TestCase):
         self.assertGreaterEqual(hi.a_hat, lo.a_hat + 0.2)
         # compare MEAN planned length over the last 50 rounds: single calls
         # can be exploration rolls, so the honest comparison is the trend.
+        # v0.2.3 (kimi-v3 V3-5): STRICT inequality — the docstring claims
+        # the hi regime plans LONGER, and >= let an inert planner pass.
         mean_hi = sum(ks_hi[-50:]) / 50.0
         mean_lo = sum(ks_lo[-50:]) / 50.0
-        self.assertGreaterEqual(
+        self.assertGreater(
             mean_hi, mean_lo,
-            f"higher acceptance must not plan shorter (hi {mean_hi:.1f} vs lo {mean_lo:.1f})",
+            f"higher acceptance must plan LONGER, not merely not-shorter (hi {mean_hi:.1f} vs lo {mean_lo:.1f})",
         )
 
     def test_chain_verifies_and_tamper_fails(self):
@@ -148,10 +150,12 @@ class PlannerTests(unittest.TestCase):
         blob = repr(rec) + repr(pl.decision_chain())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: {banned!r}")
-        self.assertEqual(rec["spec"], "szl.specrouter.attested/0.2.2")
+        self.assertEqual(rec["spec"], "szl.specrouter.attested/0.2.3")
         self.assertEqual(rec["rounds_planned"], rec["rounds_observed"])
         self.assertGreaterEqual(rec["explored_rounds"], 0)
         self.assertIn("mode_counts", rec)
+        self.assertIn("voided_rounds", rec)  # v0.2.3 (kimi-v3 V3-3)
+        self.assertIn("refusal_reason_counts", rec)  # v0.2.3 (kimi-v3 V3-1)
         self.assertEqual(rec["chain_anchor"], GENESIS)
         self.assertFalse(rec["chain_truncated"])
 
@@ -178,7 +182,11 @@ class PlannerTests(unittest.TestCase):
         self.assertFalse(out[1][0], "voided-valid cells must not claim ingestion success")
         self.assertEqual(out[1][1], "VALID_BUT_ROUND_VOIDED")
         self.assertIsNone(pl.a_hat, "a partial-corrupt round must void the aggregate")
-        self.assertGreaterEqual(pl.telemetry_refusals, 2)
+        # v0.2.3 (kimi-v3 V3-3): one refused EVENT (the corrupt cell) +
+        # one VOIDED round — separate, comparable counters.
+        self.assertEqual(pl.telemetry_refusals, 1)
+        self.assertEqual(pl.voided_rounds, 1)
+        self.assertEqual(pl.refusal_reason_counts.get("CORRUPT_TELEMETRY_REFUSED"), 1)
         # positive control: a clean round updates a_hat normally
         clean = pl.observe_round(plan, {0: 1, 1: 1}, {0: 1, 1: 0})
         self.assertTrue(all(ok for ok, _ in clean.values()))
@@ -217,32 +225,39 @@ class PlannerTests(unittest.TestCase):
         skipped negative drafted values without recording anything).
         Whole-round void semantics (F2): any refusal voids the ENTIRE
         round — the router ingests nothing from it, so every router cell
-        stays at n=0. A round that carried ingestable cells when voided
-        records one extra refusal for the void itself. v0.2.2 (kimi-v2
-        N2/N5): voided-valid cells report ok=False (ingestion-reserved
-        contract); a malformed plan is a refusal, never a KeyError."""
+        stays at n=0. v0.2.3 (kimi-v3 V3-3) accounting: telemetry_refusals
+        counts refused EVENTS; voided_rounds counts VOIDED rounds, one
+        per refused round regardless of what it carried; every refusal
+        records its reason. v0.2.2 (kimi-v2 N2/N5): voided-valid cells
+        report ok=False (ingestion-reserved contract); a malformed plan
+        is a refusal, never a KeyError."""
         pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0, k_min=2, k_max=2)
         plan = pl.plan_round()
         before = pl.telemetry_refusals
         out = pl.observe_round(plan, {0: "5", 1: 1}, {0: 1, 1: 1})  # string count: refused
-        self.assertEqual(pl.telemetry_refusals, before + 2)  # malformed cell + voided round
+        self.assertEqual(pl.telemetry_refusals, before + 1)  # one refused event
+        self.assertEqual(pl.voided_rounds, 1)  # one voided round
         self.assertFalse(out[0][0], "malformed drafted count must be reported refused")
         self.assertIn("MALFORMED", out[0][1])
         self.assertFalse(out[1][0], "the clean cell is voided with the round, NOT ingested")
         self.assertEqual(out[1][1], "VALID_BUT_ROUND_VOIDED")
         out = pl.observe_round(plan, {0: -1, 1: 1}, {0: 1, 1: 1})  # negative: refused, not silent
-        self.assertEqual(pl.telemetry_refusals, before + 4)
+        self.assertEqual(pl.telemetry_refusals, before + 2)
+        self.assertEqual(pl.voided_rounds, 2)
         out = pl.observe_round(plan, {True: 1}, {True: 1})  # bool position: refused, not p1
-        self.assertEqual(pl.telemetry_refusals, before + 5)
+        self.assertEqual(pl.telemetry_refusals, before + 3)
+        self.assertEqual(pl.voided_rounds, 3, "a refused round with nothing ingestable still voids once")
         self.assertNotIn(1, out, "a bool position is not reportable as key 1")
         out = pl.observe_round(plan, {0: 1}, {0: None})  # None accepted: refused
-        self.assertEqual(pl.telemetry_refusals, before + 6)
+        self.assertEqual(pl.telemetry_refusals, before + 4)
+        self.assertEqual(pl.voided_rounds, 4)
         self.assertIsNone(pl.a_hat)
         # kimi-v2 N2 mixed case: malformed position PLUS valid cells —
         # the valid cells are voided (ok=False), void recorded, router untouched.
         # (A string position avoids the bool/1 dict-key collision.)
         out = pl.observe_round(plan, {"x": 1, 0: 1, 1: 1}, {0: 1, 1: 1})
-        self.assertEqual(pl.telemetry_refusals, before + 8, "malformed-position refusal + round void")
+        self.assertEqual(pl.telemetry_refusals, before + 5)
+        self.assertEqual(pl.voided_rounds, 5)
         self.assertEqual(out[0], (False, "VALID_BUT_ROUND_VOIDED"))
         self.assertEqual(out[1], (False, "VALID_BUT_ROUND_VOIDED"))
         self.assertNotIn("x", out, "a malformed position is not reportable as a key")
@@ -250,12 +265,24 @@ class PlannerTests(unittest.TestCase):
         # kimi-v2 N5: a malformed PLAN is a recorded refusal, never a crash
         out = pl.observe_round({}, {0: 1}, {0: 1})  # no k/assignment
         self.assertEqual(out, {})
-        self.assertEqual(pl.telemetry_refusals, before + 9)
+        self.assertEqual(pl.telemetry_refusals, before + 6)
+        self.assertEqual(pl.refusal_reason_counts.get("PLAN_MALFORMED_REFUSED"), 1)
         out = pl.observe_round({"k": 2, "assignment": {0: "heavy-early"}}, {0: 1, 1: 1}, {0: 1, 1: 1})
         self.assertEqual(out, {0: (False, "PLAN_MALFORMED_REFUSED"), 1: (False, "PLAN_MALFORMED_REFUSED")})
-        self.assertEqual(pl.telemetry_refusals, before + 10)
+        self.assertEqual(pl.telemetry_refusals, before + 7)
         out = pl.observe_round({"k": True, "assignment": {0: "heavy-early"}}, {0: 1}, {0: 1})
-        self.assertEqual(pl.telemetry_refusals, before + 11)
+        self.assertEqual(pl.telemetry_refusals, before + 8)
+        # kimi-v3 V3-2: plan SEMANTIC validation — unknown head and
+        # out-of-bounds k are PLAN_MALFORMED, never fed to the router
+        out = pl.observe_round({"k": 2, "assignment": {0: "heavy-early", 1: "ghost-head"}},
+                               {0: 1, 1: 1}, {0: 1, 1: 1})
+        self.assertEqual(out, {0: (False, "PLAN_MALFORMED_REFUSED"), 1: (False, "PLAN_MALFORMED_REFUSED")})
+        self.assertEqual(pl.telemetry_refusals, before + 9)
+        out = pl.observe_round({"k": 9, "assignment": {p: "heavy-early" for p in range(9)}},
+                               {0: 1}, {0: 1})
+        self.assertEqual(pl.telemetry_refusals, before + 10)
+        self.assertEqual(pl.refusal_reason_counts.get("PLAN_MALFORMED_REFUSED"), 5)
+        self.assertEqual(pl.voided_rounds, 10, "every refused round voids exactly once")
         # router cells untouched by any of it (whole-round void)
         for b in pl.router.bandits.values():
             for st in b.stats.values():
@@ -424,6 +451,11 @@ class PlannerTests(unittest.TestCase):
                    dict(k_min=1.0, k_max=8), dict(k_min=1, k_max=8.0)):
             with self.assertRaises(AdaptiveError, msg=str(kw)):
                 RoutedDraftPlanner([HEAVY], **kw)
+        # kimi-v3 V3-4: NaN margin must fail closed at the constructor
+        # boundary (NaN hysteresis comparisons are all False, silently
+        # disabling challenger switching forever).
+        with self.assertRaises(ValueError):
+            RoutedDraftPlanner([HEAVY], margin=float("nan"))
 
 
 if __name__ == "__main__":

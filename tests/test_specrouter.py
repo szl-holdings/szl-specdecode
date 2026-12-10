@@ -150,7 +150,7 @@ class SpecRouterTests(unittest.TestCase):
         blob = repr(r1.receipt())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: found {banned!r}")
-        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.3")
+        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.4")
 
     def test_update_rejected_increments_per_cell(self):
         r = SpecRouter([HEAVY, LIGHT])
@@ -324,6 +324,23 @@ class SpecRouterTests(unittest.TestCase):
         # value-level corruption still refused distinctly
         out = r.observe_round({0: "heavy-early"}, {0: 1}, {0: 2})
         self.assertEqual(out[0][1], "CORRUPT_TELEMETRY_REFUSED")
+
+    def test_router_constructor_fails_closed_margin_and_depth(self):
+        """v0.1.4 (LAP183 kimi-v3 V3-4): NaN margin silently disabled
+        challenger switching forever (NaN comparisons are all False);
+        bool/float max_draft_len crashed later in range()."""
+        with self.assertRaises(ValueError):
+            SpecRouter([HEAVY], margin=float("nan"))
+        with self.assertRaises(ValueError):
+            SpecRouter([HEAVY], margin=True)
+        with self.assertRaises(ValueError):
+            SpecRouter([HEAVY], margin=-0.5)
+        with self.assertRaises(ValueError):
+            SpecRouter([HEAVY], max_draft_len=2.5)
+        with self.assertRaises(ValueError):
+            SpecRouter([HEAVY], max_draft_len=True)
+        with self.assertRaises(ValueError):
+            SpecRouter([HEAVY], max_draft_len=0)
 
 
 if __name__ == "__main__":

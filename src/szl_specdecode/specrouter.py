@@ -33,7 +33,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-SPECROUTER_VERSION = "szl.specrouter/0.1.3"
+SPECROUTER_VERSION = "szl.specrouter/0.1.4"
 # v0.1.1 (LAP182 repair of the merged v0.1.0, additive semantics fixes):
 # (A) route() now scores incumbents and challengers with the SAME
 #     cost-adjusted metric _prior_best() uses at initialization. v0.1.0
@@ -102,6 +102,9 @@ SPECROUTER_VERSION = "szl.specrouter/0.1.3"
 # finiteness BEFORE comparisons — a string count crashed with TypeError
 # and NaN/inf samples were INGESTED (NaN < 0 is False), poisoning the
 # estimator permanently. Both are now MALFORMED_TELEMETRY_REFUSED.
+# v0.1.4 (LAP183 kimi-v3 V3-4): SpecRouter constructor validates margin
+# (finite, non-bool, >= 0 — NaN silently disabled challenger switching)
+# and max_draft_len (int >= 1 — bool/float crashed later in range()).
 DEFAULT_MARGIN = 0.10  # challenger must beat incumbent by 10% to switch (no thrash)
 DEFAULT_SWITCH_STREAK = 3  # ...and must do it for 3 consecutive rounds (anti-thrash persistence)
 DEFAULT_EWMA_ALPHA = 0.20  # recency display only (receipt); NOT used for decisions
@@ -296,6 +299,19 @@ class SpecRouter:
     ):
         if not heads:
             raise ValueError("FAIL_CLOSED: router requires at least one draft head")
+        # LAP183 v0.1.4 (kimi-v3 V3-4): margin and max_draft_len validated
+        # at construction — NaN margin makes every hysteresis comparison
+        # False and silently disables challenger switching forever; a
+        # bool/float max_draft_len crashed later in range().
+        if (
+            isinstance(margin, bool)
+            or not isinstance(margin, (int, float))
+            or not math.isfinite(margin)
+            or margin < 0
+        ):
+            raise ValueError("FAIL_CLOSED: margin must be a finite number >= 0")
+        if isinstance(max_draft_len, bool) or not isinstance(max_draft_len, int) or max_draft_len < 1:
+            raise ValueError("FAIL_CLOSED: max_draft_len must be an int >= 1")
         ids = [h.head_id for h in heads]
         if len(set(ids)) != len(ids):
             raise ValueError("FAIL_CLOSED: duplicate head_id in registry")

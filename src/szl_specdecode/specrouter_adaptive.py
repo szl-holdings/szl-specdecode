@@ -76,6 +76,23 @@ adjudication with one sub-claim rejected):
   — counting it as a refusal reintroduces the phantom-refusal defect
   LAP182 fix B removed (13,975 manufactured refusals). Absence from
   drafted remains not-observed, not-refused.
+
+LAP183 v0.2.3 (kimi-v3 re-audit; NO_GO/5, all 5 accepted):
+- V3-1: every refusal now records its REASON in refusal_reason_counts
+  (receipt-visible) — the malformed-plan paths previously bumped a bare
+  counter and returned {}, so PLAN_MALFORMED_REFUSED was documented but
+  unobservable. The per-position mapping still carries no entry for a
+  malformed plan (there are no valid position keys to report).
+- V3-2: plan SEMANTIC validation — k must lie in [k_min, k_max] and every
+  reached position's assignment must name a REGISTERED head; violations
+  are PLAN_MALFORMED_REFUSED, never fed to the router (an unknown head
+  was previously misreported as a cell-level telemetry refusal).
+- V3-3: refusal accounting is now one stable rule — telemetry_refusals
+  counts refused EVENTS (malformed/corrupt cells, malformed plans,
+  router-refused cells); voided_rounds counts VOIDED rounds, exactly one
+  per round with any refusal, regardless of what the round carried.
+  The old code added the void to telemetry_refusals only when the round
+  had ingestable cells, making counts non-comparable across rounds.
 """
 
 from __future__ import annotations
@@ -94,7 +111,7 @@ from szl_specdecode.specrouter import (
     _canonical,
 )
 
-PLANNER_VERSION = "szl.specrouter.attested/0.2.2"
+PLANNER_VERSION = "szl.specrouter.attested/0.2.3"
 GENESIS = "0" * 64
 A_HAT_ALPHA = 0.20  # EWMA for the planner-level acceptance estimate
 MAX_CHAIN_RECORDS = 4096  # fail-closed bounded memory, not an unbounded ledger
@@ -178,6 +195,8 @@ class RoutedDraftPlanner:
         self.rounds_planned = 0
         self.rounds_observed = 0
         self.telemetry_refusals = 0
+        self.voided_rounds = 0  # LAP183 v0.2.3 (kimi-v3 V3-3): one per refused round
+        self.refusal_reason_counts: Dict[str, int] = {}  # V3-1: reason-visible refusals
         self.explored_rounds = 0
         self.mode_counts: Dict[str, int] = {}
         self._rng = _random.Random(seed)  # seeded: exploration is deterministic
@@ -349,34 +368,55 @@ class RoutedDraftPlanner:
         planned window). Fail-closed. Positions planned but never reached
         carry no verification outcome — they are not fed and not refused.
 
-        LAP183 (audit F2/F7 + kimi-v2 N2/N5): the ENTIRE round is
-        fail-closed — a round with ANY refused cell contributes nothing
-        anywhere: the router is not called (v0.2.0 ingested the clean
-        cells of a partially-corrupt round) and planner-level a_hat is
-        untouched. Malformed inputs (bool or non-int positions,
-        non-numeric, non-finite, or negative counts) and value-level
-        corruption (accepted > drafted) are recorded refusals — never a
-        crash, never a silent drop (v0.2.0 raised TypeError on strings
-        and silently skipped negative drafted values via its max(0, ...)
-        clamp). Malformed POSITIONS are counted but not reportable in the
-        returned mapping (a bool is not a valid key). ok=True is reserved
-        for router-validated INGESTION; valid cells of a voided round
-        return ok=False with reason VALID_BUT_ROUND_VOIDED (kimi-v2 N2:
-        callers summing ok flags must not mistake voided for ingested).
-        A malformed PLAN (missing/invalid k or assignment) is a recorded
-        PLAN_MALFORMED_REFUSED, never a KeyError crash (kimi-v2 N5)."""
+        LAP183 (audit F2/F7 + kimi-v2 N2/N5 + kimi-v3 V3-1/2/3): the
+        ENTIRE round is fail-closed — a round with ANY refused cell
+        contributes nothing anywhere: the router is not called (v0.2.0
+        ingested the clean cells of a partially-corrupt round) and
+        planner-level a_hat is untouched. Malformed inputs (bool or
+        non-int positions, non-numeric, non-finite, or negative counts)
+        and value-level corruption (accepted > drafted) are recorded
+        refusals — never a crash, never a silent drop (v0.2.0 raised
+        TypeError on strings and silently skipped negative drafted
+        values via its max(0, ...) clamp). Malformed POSITIONS are
+        counted but not reportable in the returned mapping (a bool is
+        not a valid key). ok=True is reserved for router-validated
+        INGESTION; valid cells of a voided round return ok=False with
+        reason VALID_BUT_ROUND_VOIDED (kimi-v2 N2).
+
+        v0.2.3 accounting (kimi-v3 V3-3, ONE stable rule):
+        - telemetry_refusals counts refused EVENTS (each malformed or
+          corrupt cell, each malformed plan, each router-refused cell);
+        - voided_rounds counts VOIDED rounds — exactly one increment per
+          round in which ANY refusal occurred, regardless of what the
+          round carried, so counts are comparable across rounds;
+        - refusal_reason_counts records the reason of every refused
+          event (V3-1) — including PLAN_MALFORMED_REFUSED for a
+          malformed plan, whose per-position mapping is empty because a
+          malformed plan has no valid position keys to report.
+        Plan SEMANTIC validation (V3-2): k must lie in [k_min, k_max]
+        and every reached position's assignment must name a REGISTERED
+        head; violations are PLAN_MALFORMED_REFUSED and never reach the
+        router (an unknown head was previously misreported as a
+        cell-level telemetry refusal)."""
+        def _refuse(reason: str) -> None:
+            self.telemetry_refusals += 1
+            self.refusal_reason_counts[reason] = self.refusal_reason_counts.get(reason, 0) + 1
+
         try:
             k = plan["k"]
             plan_assignment = plan["assignment"]
         except (KeyError, TypeError):
-            self.telemetry_refusals += 1
+            _refuse("PLAN_MALFORMED_REFUSED")
+            self.voided_rounds += 1
             self.rounds_observed += 1
             return {}
         if (
-            isinstance(k, bool) or not isinstance(k, int) or k <= 0
+            isinstance(k, bool) or not isinstance(k, int)
+            or not self.k_min <= k <= self.k_max
             or not isinstance(plan_assignment, dict)
         ):
-            self.telemetry_refusals += 1
+            _refuse("PLAN_MALFORMED_REFUSED")
+            self.voided_rounds += 1
             self.rounds_observed += 1
             return {}
         out: Dict[int, Tuple[bool, str]] = {}
@@ -384,14 +424,14 @@ class RoutedDraftPlanner:
         refused = False
         for p in drafted:
             if isinstance(p, bool) or not isinstance(p, int):
-                self.telemetry_refusals += 1
+                _refuse("MALFORMED_POSITION_REFUSED")
                 refused = True
                 continue
             if not 0 <= p < k:
                 continue  # outside this plan's window: not observed, not a refusal
             d = drafted[p]
             if isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(d) or d < 0:
-                self.telemetry_refusals += 1
+                _refuse("MALFORMED_DRAFTED_REFUSED")
                 refused = True
                 out[p] = (False, "MALFORMED_DRAFTED_REFUSED")
                 continue
@@ -399,30 +439,31 @@ class RoutedDraftPlanner:
                 continue  # chain never reached p: not observed, not a refusal
             a = accepted.get(p, 0)
             if isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or a < 0:
-                self.telemetry_refusals += 1
+                _refuse("MALFORMED_ACCEPTED_REFUSED")
                 refused = True
                 out[p] = (False, "MALFORMED_ACCEPTED_REFUSED")
                 continue
             if a > d:
-                self.telemetry_refusals += 1
+                _refuse("CORRUPT_TELEMETRY_REFUSED")
                 refused = True
                 out[p] = (False, "CORRUPT_TELEMETRY_REFUSED")
                 continue
             reached.append(p)
         if refused:
             # F2/F7: any refusal voids the whole round — nothing reaches
-            # the router or a_hat. The void itself is a recorded refusal
-            # whenever the round carried ingestable cells.
+            # the router or a_hat.
             for p in reached:
                 out[p] = (False, "VALID_BUT_ROUND_VOIDED")
-            if reached:
-                self.telemetry_refusals += 1
+            self.voided_rounds += 1
             self.rounds_observed += 1
             return out
-        if any(p not in plan_assignment for p in reached):
-            # kimi-v2 N5: a plan whose assignment does not cover the
-            # reached window is malformed — refusal, not a KeyError.
-            self.telemetry_refusals += 1
+        # V3-2: plan semantic validation before anything reaches the router
+        if any(p not in plan_assignment for p in reached) or any(
+            not isinstance(plan_assignment[p], str) or plan_assignment[p] not in self.router.heads
+            for p in reached
+        ):
+            _refuse("PLAN_MALFORMED_REFUSED")
+            self.voided_rounds += 1
             self.rounds_observed += 1
             return {p: (False, "PLAN_MALFORMED_REFUSED") for p in reached}
         assignment = {p: plan_assignment[p] for p in reached}
@@ -436,11 +477,13 @@ class RoutedDraftPlanner:
         if reached and all_ok and a_total <= d_total:
             rate = a_total / d_total
             self.a_hat = rate if self.a_hat is None else (1 - A_HAT_ALPHA) * self.a_hat + A_HAT_ALPHA * rate
-        elif reached:
-            self.telemetry_refusals += 1
-        for p, (ok, _reason) in outcomes.items():
+        router_refused = False
+        for p, (ok, reason) in outcomes.items():
             if not ok:
-                self.telemetry_refusals += 1
+                _refuse(f"ROUTER:{reason}")
+                router_refused = True
+        if router_refused:
+            self.voided_rounds += 1  # one void per refused round, not per cell
         self.rounds_observed += 1
         return out
 
@@ -467,6 +510,8 @@ class RoutedDraftPlanner:
             "chain_verified": ok,
             "chain_verify_reason": reason,
             "telemetry_refusals": self.telemetry_refusals,
+            "voided_rounds": self.voided_rounds,
+            "refusal_reason_counts": dict(self.refusal_reason_counts),
             "router_receipt": self.router.receipt(),
         }
         body["content_sha256"] = _sha256_hex(_canonical(body))
