@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha3_256
 from typing import Optional, Tuple
 
@@ -74,7 +74,7 @@ class StateRef:
     """Symbolic reference to one aligned hidden-state source."""
     source_kind: str          # "target" | "draft"
     source_depth: int         # 0 for target, k >= 1 for draft depth
-    state_index: int         # t-1-k
+    state_index: int          # t-1-k
     prediction_token_index: int
 
     @property
@@ -171,7 +171,8 @@ def aligned_candidates(t: int, j: int, k_steps: int) -> Tuple[StateRef, ...]:
     return tuple(cands)
 
 
-def sample_legal(candidates, rng, draw_id, flavor, seed, t, j):
+def sample_legal(candidates: Tuple[StateRef, ...], rng: random.Random,
+                 draw_id: int, flavor: str, seed: str, t: int, j: int):
     """Select one aligned source with a recorded, replayable draw.
     Returns (StateRef, ProvenanceReceipt) or Aborted on an empty set."""
     if not candidates:
@@ -235,7 +236,7 @@ def plan_hsm(request) -> dict:
                     selected="replace" if replace else "keep", lag=None))
                 if replace:
                     pick = sample_legal(cands, rng, draw_id, flavor,
-                                        seed, t, j)
+                                       seed, t, j)
                     if isinstance(pick, Aborted):
                         aborted = pick
                         break
@@ -274,10 +275,10 @@ def plan_hsm(request) -> dict:
     }
     plan["plan_digest"] = _digest(
         b"plan", _canonical({x: plan[x] for x in
-                             ("schema", "plan_kind", "status", "flavor",
-                              "token_count", "mtp_steps", "depths",
-                              "seed", "cells", "draws",
-                              "aborted_reason")}).encode("utf-8"))
+                              ("schema", "plan_kind", "status", "flavor",
+                               "token_count", "mtp_steps", "depths",
+                               "seed", "cells", "draws",
+                               "aborted_reason")}).encode("utf-8"))
     plan.update(_honesty_fields())
     return plan
 
@@ -310,9 +311,8 @@ def plan_hsgd(request) -> dict:
                 draw_id=draw_id, purpose="hsgd_detach", token_index=t,
                 prediction_depth=j, flavor="hsgd", seed=seed,
                 draw_index=1, algorithm="random.Random.random",
-                candidates=("detach", "flow"),
-                selected="detach" if detach else "flow",
-                lag=j - 1 if j > 1 else None))
+                candidates=("detach", "flow"), selected="detach" if detach
+                else "flow", lag=j - 1 if j > 1 else None))
             cells.append({
                 "token_index": t, "prediction_depth": j,
                 "detach_inter_step_edge": detach,
