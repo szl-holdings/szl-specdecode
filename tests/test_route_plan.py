@@ -204,5 +204,58 @@ class TestHonesty(unittest.TestCase):
                       plan["position_split_evidence"])
 
 
+
+
+class TestLap121ReviewFixes(unittest.TestCase):
+    """Pins the lap121 dual-review (kimi + mistral) fixes."""
+
+    def test_paper_split_rejects_explicit_p_hsm_none(self):
+        req = {"token_count": 5, "mtp_steps": 3, "seed": "lap121",
+               "policy": "paper_split", "split_point": 1,
+               "detach_probability": 0.5, "p_hsm": None}
+        with self.assertRaises(RouteHold) as cm:
+            plan_position_route(req)
+        self.assertEqual(cm.exception.args[0], "P_HSM_UNEXPECTED")
+
+    def test_bernoulli_rejects_explicit_split_point_none(self):
+        req = {"token_count": 4, "mtp_steps": 4, "seed": "lap121",
+               "policy": "bernoulli_route", "p_hsm": 0.5,
+               "detach_probability": 0.5, "split_point": None}
+        with self.assertRaises(RouteHold) as cm:
+            plan_position_route(req)
+        self.assertEqual(cm.exception.args[0],
+                         "SPLIT_POINT_UNEXPECTED")
+
+    def test_seed_budget_cap(self):
+        base = {"token_count": 4, "mtp_steps": 3, "seed": "x" * 220,
+                "policy": "bernoulli_route", "p_hsm": 0.5,
+                "detach_probability": 0.5}
+        plan = plan_position_route(dict(base))
+        self.assertEqual(plan["status"], "PLANNED")
+        for dp in plan["depth_plans"]:
+            self.assertLessEqual(len(dp["child_seed"]), 256)
+        base["seed"] = "x" * 221
+        with self.assertRaises(RouteHold) as cm:
+            plan_position_route(base)
+        self.assertEqual(cm.exception.args[0], "SEED_INVALID")
+
+    def test_child_non_planhold_exception_translated(self):
+        import szl_specdecode.route_plan as rp
+        req = {"token_count": 3, "mtp_steps": 2, "seed": "lap121",
+               "policy": "paper_split", "split_point": 1,
+               "detach_probability": 0.5}
+
+        def boom(_request):
+            raise KeyError("unexpected child schema")
+
+        orig = rp.plan_hsm
+        rp.plan_hsm = boom
+        try:
+            with self.assertRaises(RouteHold) as cm:
+                plan_position_route(req)
+        finally:
+            rp.plan_hsm = orig
+        self.assertEqual(cm.exception.args[0], "CHILD_PLAN_FAILED")
+
 if __name__ == "__main__":
     unittest.main()
