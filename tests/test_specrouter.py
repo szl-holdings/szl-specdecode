@@ -150,7 +150,7 @@ class SpecRouterTests(unittest.TestCase):
         blob = repr(r1.receipt())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: found {banned!r}")
-        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.1")
+        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.2")
 
     def test_update_rejected_increments_per_cell(self):
         r = SpecRouter([HEAVY, LIGHT])
@@ -223,6 +223,83 @@ class SpecRouterTests(unittest.TestCase):
             r2.route_round()
         self.assertEqual(r2.probe_rounds, 0)
         self.assertIn("probe_rounds", r2.receipt())
+
+    def test_drafthead_construction_fails_closed(self):
+        """v0.1.2 (LAP183 audit F8): malformed heads must be refused at
+        construction — NaN/out-of-range priors and non-finite costs must
+        never reach an argmax. (Rail-red note: construction itself must
+        happen INSIDE assertRaises — building the malformed heads in a
+        list literal raised before the assertion could wrap it.)"""
+        bad = [
+            ("prior>1", dict(position_prior=[0.5, 1.5])),
+            ("prior<0", dict(position_prior=[0.5, -0.1])),
+            ("prior NaN", dict(position_prior=[0.5, float("nan")])),
+            ("prior bool", dict(position_prior=[0.5, True])),
+            ("empty prior", dict(position_prior=[])),
+            ("cost NaN", dict(position_prior=[0.5], cost_per_step=float("nan"))),
+            ("cost negative", dict(position_prior=[0.5], cost_per_step=-1.0)),
+        ]
+        for label, kw in bad:
+            kw.setdefault("cost_per_step", 1.0)
+            with self.assertRaises(ValueError, msg=label):
+                SpecRouter([DraftHead(head_id="h", family="f", **kw)])
+
+    def test_probe_only_discovery_converges_from_wrong_incumbent(self):
+        """v0.1.2 (LAP183 audit F6): a WRONG prior-best incumbent whose
+        challenger receives telemetry ONLY through scheduled probes must
+        still be discovered and switched away from. Deterministic."""
+        WRONG = DraftHead(
+            head_id="wrong-prior-best",
+            family="fam-w",
+            position_prior=[0.80] * 8,  # prior says: route me everywhere
+            cost_per_step=1.0,
+        )
+        RIGHT = DraftHead(
+            head_id="right-but-undersampled",
+            family="fam-r",
+            position_prior=[0.50] * 8,  # prior pessimistic; truth says: route me
+            cost_per_step=1.0,
+        )
+        r = SpecRouter([WRONG, RIGHT])
+        self.assertEqual(r.route_round()[0], "wrong-prior-best", "prior-best must start incumbent")
+        from szl_specdecode.specrouter import PROBE_INTERVAL  # noqa: E402
+
+        def truth(p, hid, rnd):
+            thr = 0.40 if hid == "wrong-prior-best" else 0.90
+            return 1 if random.Random(f"F6|{p}|{hid}|{rnd}").random() < thr else 0
+
+        for rnd in range(400):
+            if r.bandits[0].incumbent == "right-but-undersampled":
+                # flip moment: all challenger data so far is probe-sourced
+                # (pre-flip, route() only ever returns the incumbent), so
+                # the per-cell sample count must be probe-bounded — a
+                # constant-routing discovery would show ~round-count here.
+                flip_n = r.bandits[0].stats["right-but-undersampled"].n
+                self.assertLessEqual(
+                    flip_n, PROBE_INTERVAL,
+                    "challenger discovery data must be probe-bounded, not constant routing",
+                )
+                break
+            a = r.route_round()
+            drafted = {p: 1 for p in a}
+            accepted = {p: truth(p, hid, rnd) for p, hid in a.items()}
+            r.observe_round(a, drafted, accepted)
+        else:
+            self.fail("probe-only discovery must flip the incumbent within 400 rounds")
+        self.assertEqual(
+            r.bandits[0].incumbent, "right-but-undersampled",
+            "probe-only challenger telemetry must discover the better head",
+        )
+        self.assertGreaterEqual(r.probe_rounds, 8, "maturity required at least 8 probe samples")
+        # NOTE (rail-red fix): after the flip the challenger IS the incumbent,
+        # and routing to the now-known-better head every round is correct
+        # convergence — its lifetime sample count legitimately grows. The
+        # probe-boundedness invariant is asserted above AT the flip.
+        # once every challenger is mature, probes stop (steady state)
+        probes_before = r.probe_rounds
+        for _ in range(PROBE_INTERVAL * 2):
+            r.route_round()
+        self.assertEqual(r.probe_rounds, probes_before, "probes stop at convergence")
 
 
 if __name__ == "__main__":

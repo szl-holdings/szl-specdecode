@@ -93,7 +93,8 @@ def main():
                 best_name, best_u = f"{head.head_id}:fixed-k{k}", u
 
     receipt = pl.receipt()
-    ok, reason = verify_decision_chain(pl.decision_chain(), GENESIS)
+    export = pl.decision_chain()
+    ok, reason = verify_decision_chain(export["records"], export["anchor"])
     incumbents = {p: b.incumbent for p, b in pl.router.bandits.items()}
     estimates = {}
     for p in range(8):

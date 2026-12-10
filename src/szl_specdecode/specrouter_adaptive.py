@@ -27,11 +27,36 @@ Honesty notes (estate doctrine):
   deeper windows so starved cells recover from unlucky early EWMA
   (pure-greedy argmax locks in forever — observed live, fixed here).
   Every exploration round is attested in the decision chain.
+  Exploration recovery is CONDITIONAL (LAP183 audit F5): a starved cell
+  recovers only when the acceptance chain actually reaches it. Under
+  sequential verification deep cells are rarely reached, so they may
+  stay prior-bound indefinitely — this is structural, disclosed by
+  their per-cell n counts in the receipt; n is the honesty dial.
 - The planner also evaluates uniform single-head fallback plans each
   round, so it can never lose (in modeled utility) to the static plan
   of any one family: it subsumes them. The chosen mode is attested.
+- "Attested" names the RECEIPT FORMAT (AIR/Finest-AI style content-free
+  hash chain), NOT cryptographic attestation (LAP183 audit F10): the
+  decision chain is tamper-EVIDENT — any edit to a record breaks every
+  later digest — but it carries no signer identity or signature; anyone
+  can construct a self-consistent chain for fabricated decisions.
 - No speedup claim beyond modeled utility; no GPU kernel claim.
 - Receipts are content-free: no prompts, no tokens, no model weights.
+
+LAP183 v0.2.1 (kimi-audit repair; audit NO_GO/12, 9 accepted after
+adjudication, F4 and the F9/F11 common-variate sub-claims rejected with
+code receipts):
+- F2: planner-level a_hat aggregates ONLY cells the router validated
+  OK this round; a round with any refused cell contributes nothing
+  (v0.2.0 summed raw values, so a partially-corrupt round could slip
+  through the aggregate sanity check).
+- F3: bounded chain trimming now commits the dropped prefix to
+  chain_anchor; verification runs against the anchor, so long-running
+  planners stay verifiable (v0.2.0 trimmed silently and broke genesis
+  verification past 4096 decisions).
+- F7: malformed telemetry (non-int/bool positions, non-numeric or
+  negative counts) is a recorded refusal, never a crash and never a
+  silent drop (v0.2.0 crashed on strings and silently skipped negatives).
 """
 
 from __future__ import annotations
@@ -50,7 +75,7 @@ from szl_specdecode.specrouter import (
     _canonical,
 )
 
-PLANNER_VERSION = "szl.specrouter.attested/0.2.0"
+PLANNER_VERSION = "szl.specrouter.attested/0.2.1"
 GENESIS = "0" * 64
 A_HAT_ALPHA = 0.20  # EWMA for the planner-level acceptance estimate
 MAX_CHAIN_RECORDS = 4096  # fail-closed bounded memory, not an unbounded ledger
@@ -117,6 +142,7 @@ class RoutedDraftPlanner:
         self.a_hat: Optional[float] = None  # planner-level EWMA of accepted/drafted
         self.chain: List[dict] = []
         self.chain_head = GENESIS
+        self.chain_anchor = GENESIS  # LAP183 F3: checkpoint digest of any trimmed prefix
         self.rounds_planned = 0
         self.rounds_observed = 0
         self.telemetry_refusals = 0
@@ -203,7 +229,14 @@ class RoutedDraftPlanner:
         exploration, is attested in the chain.
         """
         assignment = self.router.route_round()
-        greedy_cap = min(self.k_max, self._observed_frontier(assignment) + 2)
+        # LAP183 rail-red fix: the frontier gate constrains how far greedy
+        # may EXTEND beyond verified depth, but it must never push the
+        # candidate window below the operator-declared k_min — with zero
+        # mature telemetry (frontier -1) and k_min=2 the v0.2.1 draft
+        # computed cap=1, both candidate loops were empty, and plan_round
+        # crashed unpacking None. For k_min=1 the floor is a no-op, so
+        # LAP182 of-record bench behavior is unchanged.
+        greedy_cap = max(self.k_min, min(self.k_max, self._observed_frontier(assignment) + 2))
         best = None  # (utility, mode, k, a_hat, cost, assignment)
         for k in range(self.k_min, greedy_cap + 1):
             a_hat, utility = self._window_utility(assignment, k)
@@ -224,7 +257,7 @@ class RoutedDraftPlanner:
                 utility = chain_expectation / (cost + self.cost_verify)
                 if utility > best[0]:
                     best = (utility, f"static:{head.head_id}", k, a_hat, cost, uniform)
-        utility, mode, k, a_hat, cost, chosen = best
+        utility, mode, k, a_hat, cost, chosen = best  # unreachable None: see greedy_cap floor
 
         # epsilon-decay exploration (deterministic, seeded, attested)
         explored = False
@@ -252,7 +285,12 @@ class RoutedDraftPlanner:
         self.rounds_planned += 1
         self.explored_rounds += 1 if explored else 0
         self.mode_counts[mode] = self.mode_counts.get(mode, 0) + 1
-        if len(self.chain) > MAX_CHAIN_RECORDS:  # bounded: trim oldest, chain head intact
+        if len(self.chain) > MAX_CHAIN_RECORDS:
+            # LAP183 F3: bounded memory WITHOUT losing verifiability —
+            # the trimmed prefix's head digest is committed to
+            # chain_anchor; verification runs against the anchor.
+            dropped = self.chain[: len(self.chain) - MAX_CHAIN_RECORDS]
+            self.chain_anchor = dropped[-1]["digest"]
             self.chain = self.chain[-MAX_CHAIN_RECORDS:]
         return {
             "k": k,
@@ -272,29 +310,87 @@ class RoutedDraftPlanner:
         """Feed verified acceptance for the positions actually REACHED by the
         verification chain (the caller-declared `drafted` keys within the
         planned window). Fail-closed. Positions planned but never reached
-        carry no verification outcome — they are not fed and not refused."""
+        carry no verification outcome — they are not fed and not refused.
+
+        LAP183 (audit F2/F7): the ENTIRE round is fail-closed — a round
+        with ANY refused cell contributes nothing anywhere: the router is
+        not called (v0.2.0 ingested the clean cells of a partially-corrupt
+        round) and planner-level a_hat is untouched. Malformed inputs (bool
+        or non-int positions, non-numeric, non-finite, or negative counts)
+        and value-level corruption (accepted > drafted) are recorded
+        refusals — never a crash, never a silent drop (v0.2.0 raised
+        TypeError on strings and silently skipped negative drafted values
+        via its max(0, ...) clamp). Malformed POSITIONS are counted but not
+        reportable in the returned mapping (a bool is not a valid key)."""
         k = plan["k"]
-        reached = [p for p in drafted if isinstance(p, int) and 0 <= p < k and max(0, drafted.get(p, 0)) > 0]
+        out: Dict[int, Tuple[bool, str]] = {}
+        reached: List[int] = []
+        refused = False
+        for p in drafted:
+            if isinstance(p, bool) or not isinstance(p, int):
+                self.telemetry_refusals += 1
+                refused = True
+                continue
+            if not 0 <= p < k:
+                continue  # outside this plan's window: not observed, not a refusal
+            d = drafted[p]
+            if isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(d) or d < 0:
+                self.telemetry_refusals += 1
+                refused = True
+                out[p] = (False, "MALFORMED_DRAFTED_REFUSED")
+                continue
+            if d == 0:
+                continue  # chain never reached p: not observed, not a refusal
+            a = accepted.get(p, 0)
+            if isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or a < 0:
+                self.telemetry_refusals += 1
+                refused = True
+                out[p] = (False, "MALFORMED_ACCEPTED_REFUSED")
+                continue
+            if a > d:
+                self.telemetry_refusals += 1
+                refused = True
+                out[p] = (False, "CORRUPT_TELEMETRY_REFUSED")
+                continue
+            reached.append(p)
+        if refused:
+            # F2/F7: any refusal voids the whole round — nothing reaches
+            # the router or a_hat. The void itself is a recorded refusal
+            # whenever the round carried ingestable cells.
+            for p in reached:
+                out[p] = (True, "VALID_BUT_ROUND_VOIDED")
+            if reached:
+                self.telemetry_refusals += 1
+            self.rounds_observed += 1
+            return out
         assignment = {p: plan["assignment"][p] for p in reached}
         outcomes = self.router.observe_round(assignment, drafted, accepted)
-        d_total = sum(max(0, drafted.get(p, 0)) for p in reached)
-        a_total = sum(max(0, accepted.get(p, 0)) for p in reached)
-        if d_total > 0 and a_total <= d_total:
+        out.update(outcomes)
+        # F2: aggregate only router-validated cells; a refused cell voids
+        # the whole round's planner-level update (fail-closed).
+        all_ok = all(ok for ok, _ in outcomes.values())
+        d_total = sum(drafted[p] for p in reached)
+        a_total = sum(accepted[p] for p in reached)
+        if reached and all_ok and a_total <= d_total:
             rate = a_total / d_total
             self.a_hat = rate if self.a_hat is None else (1 - A_HAT_ALPHA) * self.a_hat + A_HAT_ALPHA * rate
-        else:
+        elif reached:
             self.telemetry_refusals += 1
         for p, (ok, _reason) in outcomes.items():
             if not ok:
                 self.telemetry_refusals += 1
         self.rounds_observed += 1
-        return outcomes
+        return out
 
     # -- attested receipt --------------------------------------------------
 
     def receipt(self) -> dict:
-        """Content-free attested spec-decode receipt (no prompts, no tokens)."""
-        ok, reason = verify_decision_chain(self.chain, GENESIS)
+        """Content-free attested spec-decode receipt (no prompts, no tokens).
+
+        chain_anchor is the checkpoint digest any trimmed prefix commits
+        to (LAP183 F3); the retained window verifies against it, so the
+        receipt stays verifiable past MAX_CHAIN_RECORDS decisions."""
+        ok, reason = verify_decision_chain(self.chain, self.chain_anchor)
         body = {
             "spec": PLANNER_VERSION,
             "rounds_planned": self.rounds_planned,
@@ -303,6 +399,8 @@ class RoutedDraftPlanner:
             "mode_counts": dict(self.mode_counts),
             "a_hat": round(self.a_hat, 6) if self.a_hat is not None else None,
             "chain_head": self.chain_head,
+            "chain_anchor": self.chain_anchor,
+            "chain_truncated": self.chain_anchor != GENESIS,
             "chain_len": len(self.chain),
             "chain_verified": ok,
             "chain_verify_reason": reason,
@@ -312,9 +410,11 @@ class RoutedDraftPlanner:
         body["content_sha256"] = _sha256_hex(_canonical(body))
         return body
 
-    def decision_chain(self) -> List[dict]:
-        """Full decision chain for external verification (content-free)."""
-        return json.loads(json.dumps(self.chain))  # deep copy, no live refs
+    def decision_chain(self) -> dict:
+        """Chain export for external verification (content-free): the
+        retained records plus the anchor digest they verify against
+        (GENESIS when nothing was trimmed)."""
+        return json.loads(json.dumps({"anchor": self.chain_anchor, "records": self.chain}))
 
 
 def simulate_planned(

@@ -28,11 +28,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-SPECROUTER_VERSION = "szl.specrouter/0.1.1"
+SPECROUTER_VERSION = "szl.specrouter/0.1.2"
 # v0.1.1 (LAP182 repair of the merged v0.1.0, additive semantics fixes):
 # (A) route() now scores incumbents and challengers with the SAME
 #     cost-adjusted metric _prior_best() uses at initialization. v0.1.0
@@ -52,8 +53,10 @@ SPECROUTER_VERSION = "szl.specrouter/0.1.1"
 #     steady-state sd ~ 0.12 — measured live: a Bernoulli(0.85) cell
 #     wobbled to ewma 0.999 with n=1,171 while its true mean was 0.841.
 #     Feeding that noise into an argmax made draft length thrash and
-#     lock in. The posterior mean is unbiased, converges to the
-#     empirical rate, and stays exactly at the prior below MIN_SAMPLES
+#     lock in. The posterior mean is CONSISTENT (asymptotically
+#     unbiased) and converges to the empirical rate; for finite n it is
+#     prior-SHRUNK — biased toward the prior by design — and it stays
+#     exactly at the prior below MIN_SAMPLES
 #     (fail-closed doctrine unchanged). ewma_accept is kept in the
 #     receipt as a recency display only, never used for decisions.
 #     The old UCB exploration bonus (decaying with the cell's own n) is
@@ -79,6 +82,22 @@ SPECROUTER_VERSION = "szl.specrouter/0.1.1"
 #     acceptance-vs-cost; it agrees with per-cost acceptance ratios for
 #     cost ratios in ~[0.5, 2] and is disclosed as an approximation
 #     outside that band.
+# v0.1.2 (LAP183 kimi-audit repair — honest prose + fail-closed hardening;
+# audit verdict NO_GO/12 flaws, 9 accepted after adjudication, F4 and the
+# F9/F11 common-variate sub-claims rejected with code receipts):
+# (E) Estimator prose made honest (audit F1): "unbiased" withdrawn —
+#     the posterior mean is consistent but prior-shrunk for finite n.
+#     The ESTIMAND is the unweighted mean of per-round acceptance
+#     rates (each observed round counts once); a token-weighted rate is
+#     a different estimand, deliberately not used (per-round weighting
+#     is robust to bursty rounds and matches the per-round decision
+#     cadence).
+# (F) DraftHead construction fails closed (audit F8): priors must be
+#     finite rates in [0, 1] on a non-empty profile; cost_per_step must
+#     be finite and non-negative.
+# (G) _canonical refuses non-finite floats via allow_nan=False (audit
+#     F9): NaN/Inf telemetry now raises instead of emitting invalid
+#     JSON into a receipt.
 DEFAULT_MARGIN = 0.10  # challenger must beat incumbent by 10% to switch (no thrash)
 DEFAULT_SWITCH_STREAK = 3  # ...and must do it for 3 consecutive rounds (anti-thrash persistence)
 DEFAULT_EWMA_ALPHA = 0.20  # recency display only (receipt); NOT used for decisions
@@ -87,7 +106,9 @@ PROBE_INTERVAL = 16  # every N-th round: route immature challengers (data-gated)
 
 
 def _canonical(obj) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+    # LAP183 audit F9 (G): allow_nan=False — receipts fail closed on
+    # non-finite telemetry instead of emitting invalid JSON.
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
 
 
 def _sha256(obj) -> str:
@@ -107,6 +128,17 @@ class DraftHead:
     family: str  # e.g. "heavy-early", "light-late", "parallel-one-shot"
     position_prior: List[float]
     cost_per_step: float = 1.0
+
+    def __post_init__(self) -> None:
+        # LAP183 audit F8: malformed heads fail closed at construction —
+        # NaN/out-of-range priors or non-finite costs must not reach argmax.
+        if not self.position_prior:
+            raise ValueError("FAIL_CLOSED: position_prior must be non-empty")
+        for i, v in enumerate(self.position_prior):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0.0 <= v <= 1.0:
+                raise ValueError(f"FAIL_CLOSED: position_prior[{i}] must be a finite rate in [0, 1]")
+        if isinstance(self.cost_per_step, bool) or not math.isfinite(self.cost_per_step) or self.cost_per_step < 0:
+            raise ValueError("FAIL_CLOSED: cost_per_step must be finite and >= 0")
 
     def prior_at(self, position: int, max_len: int) -> float:
         if position < len(self.position_prior):
@@ -134,7 +166,10 @@ class HeadStats:
     def estimate(self, prior: float) -> float:
         """Acceptance estimate: exactly the prior below MIN_SAMPLES
         (fail-closed), else the empirical mean shrunk to the prior by
-        MIN_SAMPLES pseudo-counts — unbiased, convergent, low-variance."""
+        MIN_SAMPLES pseudo-counts — consistent (asymptotically
+        unbiased) and low-variance; for finite n it is prior-shrunk
+        (biased toward the prior) BY DESIGN. Estimand: the unweighted
+        mean of per-round acceptance rates (LAP183 audit F1)."""
         if self.n < DEFAULT_MIN_SAMPLES:
             return prior
         return (self.sum_accept + DEFAULT_MIN_SAMPLES * prior) / (self.n + DEFAULT_MIN_SAMPLES)

@@ -110,16 +110,18 @@ class PlannerTests(unittest.TestCase):
                 {p: 1 for p in range(plan["k"])},
                 {p: oracle(p, plan["assignment"][p], r) for p in range(plan["k"])},
             )
-        ok, reason = verify_decision_chain(pl.decision_chain(), GENESIS)
+        export = pl.decision_chain()
+        self.assertEqual(export["anchor"], GENESIS)
+        ok, reason = verify_decision_chain(export["records"], export["anchor"])
         self.assertTrue(ok, reason)
         # tamper: flip one decision bit -> whole chain fails
-        chain = pl.decision_chain()
+        chain = export["records"]
         chain[3]["decision"]["k"] = chain[3]["decision"]["k"] + 1
-        ok2, reason2 = verify_decision_chain(chain, GENESIS)
+        ok2, reason2 = verify_decision_chain(chain, export["anchor"])
         self.assertFalse(ok2)
         self.assertIn("DIGEST_MISMATCH", reason2)
         # reorder: parent link breaks
-        chain2 = pl.decision_chain()
+        chain2 = pl.decision_chain()["records"]
         chain2[2], chain2[3] = chain2[3], chain2[2]
         ok3, reason3 = verify_decision_chain(chain2, GENESIS)
         self.assertFalse(ok3)
@@ -138,10 +140,12 @@ class PlannerTests(unittest.TestCase):
         blob = repr(rec) + repr(pl.decision_chain())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: {banned!r}")
-        self.assertEqual(rec["spec"], "szl.specrouter.attested/0.2.0")
+        self.assertEqual(rec["spec"], "szl.specrouter.attested/0.2.1")
         self.assertEqual(rec["rounds_planned"], rec["rounds_observed"])
         self.assertGreaterEqual(rec["explored_rounds"], 0)
         self.assertIn("mode_counts", rec)
+        self.assertEqual(rec["chain_anchor"], GENESIS)
+        self.assertFalse(rec["chain_truncated"])
 
     def test_fail_closed_corrupt_telemetry_refused(self):
         pl = RoutedDraftPlanner([HEAVY, LIGHT])
@@ -150,6 +154,101 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(out[0][1], "CORRUPT_TELEMETRY_REFUSED")
         self.assertIsNone(pl.a_hat, "planner-level a_hat must not ingest corrupt data")
         self.assertGreaterEqual(pl.telemetry_refusals, 1)
+
+    def test_partial_corrupt_round_does_not_contaminate_a_hat(self):
+        """v0.2.1 regression (LAP183 audit F2): a round where ONE cell is
+        corrupt must contribute NOTHING to planner-level a_hat, even when
+        the raw aggregate happens to pass the sanity check. v0.2.0 summed
+        raw values, so accepted {0:2, 1:0} over drafted {0:1, 1:1} slipped
+        past a_total<=d_total and set a_hat from contaminated data."""
+        pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0, k_min=2, k_max=2)
+        plan = pl.plan_round()
+        out = pl.observe_round(plan, {0: 1, 1: 1}, {0: 2, 1: 0})
+        self.assertEqual(out[0][1], "CORRUPT_TELEMETRY_REFUSED")
+        self.assertTrue(out[1][0])
+        self.assertIsNone(pl.a_hat, "a partial-corrupt round must void the aggregate")
+        self.assertGreaterEqual(pl.telemetry_refusals, 2)
+        # positive control: a clean round updates a_hat normally
+        clean = pl.observe_round(plan, {0: 1, 1: 1}, {0: 1, 1: 0})
+        self.assertTrue(all(ok for ok, _ in clean.values()))
+        self.assertIsNotNone(pl.a_hat)
+
+    def test_chain_anchor_keeps_trimmed_chain_verifiable(self):
+        """v0.2.1 regression (LAP183 audit F3): past MAX_CHAIN_RECORDS
+        decisions the bounded chain must STILL verify — against the
+        committed anchor. v0.2.0 trimmed silently and verification broke
+        (first retained record's parent != GENESIS)."""
+        from szl_specdecode.specrouter_adaptive import MAX_CHAIN_RECORDS
+
+        pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0, k_min=1, k_max=2)
+        for _ in range(MAX_CHAIN_RECORDS + 10):
+            pl.plan_round()
+        self.assertEqual(len(pl.chain), MAX_CHAIN_RECORDS)
+        self.assertNotEqual(pl.chain_anchor, GENESIS)
+        rec = pl.receipt()
+        self.assertTrue(rec["chain_verified"], rec["chain_verify_reason"])
+        self.assertTrue(rec["chain_truncated"])
+        export = pl.decision_chain()
+        self.assertEqual(export["anchor"], pl.chain_anchor)
+        ok, reason = verify_decision_chain(export["records"], export["anchor"])
+        self.assertTrue(ok, reason)
+        # tamper inside the retained window still fails
+        records = pl.decision_chain()["records"]
+        records[0]["decision"]["k"] += 1
+        ok2, reason2 = verify_decision_chain(records, export["anchor"])
+        self.assertFalse(ok2)
+        self.assertIn("DIGEST_MISMATCH", reason2)
+
+    def test_malformed_telemetry_refused_never_crashes(self):
+        """v0.2.1 regression (LAP183 audit F7): malformed telemetry must be
+        a recorded refusal — never an exception (v0.2.0 raised TypeError on
+        string counts) and never a silent drop (v0.2.0's max(0, ...) clamp
+        skipped negative drafted values without recording anything).
+        Whole-round void semantics (F2): any refusal voids the ENTIRE
+        round — the router ingests nothing from it, so every router cell
+        stays at n=0. A round that carried ingestable cells when voided
+        records one extra refusal for the void itself."""
+        pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0, k_min=2, k_max=2)
+        plan = pl.plan_round()
+        before = pl.telemetry_refusals
+        out = pl.observe_round(plan, {0: "5", 1: 1}, {0: 1, 1: 1})  # string count: refused
+        self.assertEqual(pl.telemetry_refusals, before + 2)  # malformed cell + voided round
+        self.assertFalse(out[0][0], "malformed drafted count must be reported refused")
+        self.assertIn("MALFORMED", out[0][1])
+        self.assertTrue(out[1][0], "the clean cell is valid data, voided with the round")
+        out = pl.observe_round(plan, {0: -1, 1: 1}, {0: 1, 1: 1})  # negative: refused, not silent
+        self.assertEqual(pl.telemetry_refusals, before + 4)
+        out = pl.observe_round(plan, {True: 1}, {True: 1})  # bool position: refused, not p1
+        self.assertEqual(pl.telemetry_refusals, before + 5)
+        self.assertNotIn(1, out, "a bool position is not reportable as key 1")
+        out = pl.observe_round(plan, {0: 1}, {0: None})  # None accepted: refused
+        self.assertEqual(pl.telemetry_refusals, before + 6)
+        self.assertIsNone(pl.a_hat)
+        # router cells untouched by any of it (whole-round void)
+        for b in pl.router.bandits.values():
+            for st in b.stats.values():
+                self.assertEqual(st.n, 0, "malformed rounds must not ingest data")
+
+    def test_static_fallback_uses_live_estimates_not_priors(self):
+        """v0.2.1 (LAP183 audit F12): the static-fallback candidate must be
+        evaluated with LIVE per-position estimates, and the fallback must
+        win with mature telemetry present — not only on the zero-telemetry
+        prior path covered by the pre-existing test."""
+        A = DraftHead(head_id="A", family="fam-a", position_prior=[0.80] * 8, cost_per_step=1.0)
+        B = DraftHead(head_id="B", family="fam-b", position_prior=[0.34] * 8, cost_per_step=0.5)
+        pl = RoutedDraftPlanner([A, B], cost_verify=1.0)
+        # mature telemetry: A is bad everywhere; B is good at p0 only.
+        for _ in range(10):
+            pl.router.observe_round({p: "A" for p in range(8)}, {p: 1 for p in range(8)}, {p: 0 for p in range(8)})
+            pl.router.observe_round({0: "B"}, {0: 1}, {0: 1})
+        self.assertGreaterEqual(pl.router.bandits[0].stats["B"].n, 10)
+        plan = pl.plan_round()
+        self.assertEqual(
+            plan["mode"], "static:B",
+            f"live-estimate fallback must win here (got {plan['mode']})",
+        )
+        self.assertEqual(plan["assignment"][0], "B")
+        self.assertIn("static:B", pl.receipt()["mode_counts"])
 
     def test_fail_closed_constructors_and_costs(self):
         with self.assertRaises(ValueError):
