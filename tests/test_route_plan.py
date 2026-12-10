@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 SZL Holdings
-import math
 import unittest
 
 from szl_specdecode.route_plan import (
