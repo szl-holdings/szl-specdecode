@@ -149,5 +149,38 @@ class TestHonesty(unittest.TestCase):
                       m["single_paper_evidence"])
 
 
+
+
+class TestLap121ReviewFixes(unittest.TestCase):
+    """Pins the lap121 dual-review (kimi + mistral) fixes."""
+
+    def test_seed_budget_leaves_suffix_room(self):
+        m = build_counterfactual_family(valid_request(seed="x" * 217))
+        self.assertEqual(m["status"], "MANIFEST_PLANNED")
+        replays = (m["route_sensitivity"]["bernoulli"]
+                   ["bernoulli_replays"])
+        for r in replays:
+            self.assertLessEqual(len(r["derived_seed"]), 220)
+        with self.assertRaises(CounterfactualHold) as cm:
+            build_counterfactual_family(
+                valid_request(seed="x" * 218))
+        self.assertEqual(cm.exception.args[0], "SEED_INVALID")
+
+    def test_joint_arm_child_failure_translated(self):
+        import szl_specdecode.route_counterfactual as rc
+        from szl_specdecode.hsm_plan import PlanHold
+
+        def boom(_request):
+            raise PlanHold("CHILD_BROKE")
+
+        orig = rc.plan_hsm
+        rc.plan_hsm = boom
+        try:
+            with self.assertRaises(CounterfactualHold) as cm:
+                build_counterfactual_family(valid_request())
+        finally:
+            rc.plan_hsm = orig
+        self.assertEqual(cm.exception.args[0], "CHILD_PLAN_FAILED")
+
 if __name__ == "__main__":
     unittest.main()
