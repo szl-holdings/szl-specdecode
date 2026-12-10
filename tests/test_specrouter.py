@@ -150,7 +150,7 @@ class SpecRouterTests(unittest.TestCase):
         blob = repr(r1.receipt())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: found {banned!r}")
-        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.2")
+        self.assertEqual(r1.receipt()["spec"], "szl.specrouter/0.1.3")
 
     def test_update_rejected_increments_per_cell(self):
         r = SpecRouter([HEAVY, LIGHT])
@@ -300,6 +300,30 @@ class SpecRouterTests(unittest.TestCase):
         for _ in range(PROBE_INTERVAL * 2):
             r.route_round()
         self.assertEqual(r.probe_rounds, probes_before, "probes stop at convergence")
+
+    def test_router_update_malformed_never_crashes_never_ingests(self):
+        """v0.1.3 (LAP183 kimi-v2 N1): the BASE router's ingestion path is
+        fail-closed — v0.1.2 raised TypeError on a string count and INGESTED
+        NaN/inf samples (NaN < 0 is False), permanently poisoning
+        sum_accept/ewma. Malformed counts must be a recorded refusal."""
+        r = SpecRouter([HEAVY, LIGHT])
+        r.observe_round({0: "heavy-early"}, {0: 1}, {0: 1})  # seed telemetry
+        st = r.bandits[0].stats["heavy-early"]
+        n_before, rej_before = st.n, st.rejected_updates
+        out = r.observe_round({0: "heavy-early"}, {0: "5"}, {0: 1})  # string: refused
+        self.assertFalse(out[0][0])
+        self.assertEqual(out[0][1], "MALFORMED_TELEMETRY_REFUSED")
+        out = r.observe_round({0: "heavy-early"}, {0: 1}, {0: float("nan")})  # NaN: refused
+        self.assertEqual(out[0][1], "MALFORMED_TELEMETRY_REFUSED")
+        out = r.observe_round({0: "heavy-early"}, {0: float("inf")}, {0: 1})  # inf: refused
+        self.assertEqual(out[0][1], "MALFORMED_TELEMETRY_REFUSED")
+        out = r.observe_round({0: "heavy-early"}, {0: True}, {0: 1})  # bool: refused
+        self.assertEqual(out[0][1], "MALFORMED_TELEMETRY_REFUSED")
+        self.assertEqual(st.n, n_before, "malformed counts must never be ingested")
+        self.assertEqual(st.rejected_updates, rej_before + 4)
+        # value-level corruption still refused distinctly
+        out = r.observe_round({0: "heavy-early"}, {0: 1}, {0: 2})
+        self.assertEqual(out[0][1], "CORRUPT_TELEMETRY_REFUSED")
 
 
 if __name__ == "__main__":

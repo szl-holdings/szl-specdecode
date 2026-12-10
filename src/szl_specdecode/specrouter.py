@@ -33,7 +33,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-SPECROUTER_VERSION = "szl.specrouter/0.1.2"
+SPECROUTER_VERSION = "szl.specrouter/0.1.3"
 # v0.1.1 (LAP182 repair of the merged v0.1.0, additive semantics fixes):
 # (A) route() now scores incumbents and challengers with the SAME
 #     cost-adjusted metric _prior_best() uses at initialization. v0.1.0
@@ -98,6 +98,10 @@ SPECROUTER_VERSION = "szl.specrouter/0.1.2"
 # (G) _canonical refuses non-finite floats via allow_nan=False (audit
 #     F9): NaN/Inf telemetry now raises instead of emitting invalid
 #     JSON into a receipt.
+# v0.1.3 (LAP183 kimi-v2 N1): PositionBandit.update validates types and
+# finiteness BEFORE comparisons — a string count crashed with TypeError
+# and NaN/inf samples were INGESTED (NaN < 0 is False), poisoning the
+# estimator permanently. Both are now MALFORMED_TELEMETRY_REFUSED.
 DEFAULT_MARGIN = 0.10  # challenger must beat incumbent by 10% to switch (no thrash)
 DEFAULT_SWITCH_STREAK = 3  # ...and must do it for 3 consecutive rounds (anti-thrash persistence)
 DEFAULT_EWMA_ALPHA = 0.20  # recency display only (receipt); NOT used for decisions
@@ -245,9 +249,20 @@ class PositionBandit:
         return self.incumbent
 
     def update(self, head_id: str, drafted: int, accepted: int) -> Tuple[bool, str]:
-        """Fail-closed telemetry update. Returns (accepted_update, reason)."""
+        """Fail-closed telemetry update. Returns (accepted_update, reason).
+
+        LAP183 v0.1.3 (kimi-v2 N1): type and finiteness validation BEFORE
+        any comparison — v0.1.2 raised TypeError on a string count and
+        INGESTED NaN/inf samples (NaN < 0 is False, NaN > d is False), so
+        a non-finite sample poisoned sum_accept/ewma permanently."""
         if head_id not in self.stats:
             return False, f"UNKNOWN_HEAD:{head_id}"
+        if (
+            isinstance(drafted, bool) or not isinstance(drafted, (int, float)) or not math.isfinite(drafted)
+            or isinstance(accepted, bool) or not isinstance(accepted, (int, float)) or not math.isfinite(accepted)
+        ):
+            self.stats[head_id].rejected_updates += 1
+            return False, "MALFORMED_TELEMETRY_REFUSED"
         if drafted < 0 or accepted < 0 or accepted > drafted or drafted == 0:
             self.stats[head_id].rejected_updates += 1
             return False, "CORRUPT_TELEMETRY_REFUSED"

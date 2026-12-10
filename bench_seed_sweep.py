@@ -54,7 +54,7 @@ def main():
         )
     us = [r["utility"] for r in rows]
     out = {
-        "spec": "szl.specrouter.attested/0.2.1 seed-sweep (LAP183 F11)",
+        "spec": "szl.specrouter.attested/0.2.2 seed-sweep (LAP183 F11)",
         "rounds": ROUNDS,
         "best_static": round(best_u, 6),
         "planner_utilities": rows,

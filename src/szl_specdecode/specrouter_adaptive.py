@@ -57,6 +57,25 @@ code receipts):
 - F7: malformed telemetry (non-int/bool positions, non-numeric or
   negative counts) is a recorded refusal, never a crash and never a
   silent drop (v0.2.0 crashed on strings and silently skipped negatives).
+
+LAP183 v0.2.2 (kimi-v2 re-audit; NO_GO/5, all 5 accepted after
+adjudication with one sub-claim rejected):
+- N2/N5: cells of a voided round now return ok=False — ok=True is
+  reserved for router-validated INGESTION, so a caller summing ok flags
+  can no longer mistake voided data for ingested data.
+- N3: exploration is now attested IN THE MODE itself ("explore:<base>")
+  — v0.2.1 kept the greedy winner's mode label while k came from the
+  seeded exploration draw, understating what happened.
+- N4: constructor fails closed on NaN/inf/bool cost_verify (NaN < 0 is
+  False, so v0.2.1 accepted it and every utility went NaN) and on
+  non-int/bool k_min/k_max.
+- N5: observe_round validates the plan itself (missing/invalid k or
+  assignment) — a malformed plan was a KeyError crash, not a refusal.
+- REJECTED sub-claim (N2): "record a void when valid cells exist but
+  reached is empty". A position absent from `drafted` was NEVER drafted
+  — counting it as a refusal reintroduces the phantom-refusal defect
+  LAP182 fix B removed (13,975 manufactured refusals). Absence from
+  drafted remains not-observed, not-refused.
 """
 
 from __future__ import annotations
@@ -75,7 +94,7 @@ from szl_specdecode.specrouter import (
     _canonical,
 )
 
-PLANNER_VERSION = "szl.specrouter.attested/0.2.1"
+PLANNER_VERSION = "szl.specrouter.attested/0.2.2"
 GENESIS = "0" * 64
 A_HAT_ALPHA = 0.20  # EWMA for the planner-level acceptance estimate
 MAX_CHAIN_RECORDS = 4096  # fail-closed bounded memory, not an unbounded ledger
@@ -131,10 +150,23 @@ class RoutedDraftPlanner:
     ):
         if not heads:
             raise ValueError("FAIL_CLOSED: planner requires at least one draft head")
-        if cost_verify < 0:
-            raise AdaptiveError("BAD_COST", "cost_verify must be >= 0")
-        if not 1 <= k_min <= k_max:
-            raise AdaptiveError("BAD_K_RANGE")
+        # LAP183 v0.2.2 (kimi-v2 N4): NaN/inf/bool cost_verify passed the
+        # old `cost_verify < 0` check (NaN < 0 is False) and silently
+        # NaN-poisoned every utility; bool/float k bounds passed the
+        # range check and broke later range()/router calls.
+        if (
+            isinstance(cost_verify, bool)
+            or not isinstance(cost_verify, (int, float))
+            or not math.isfinite(cost_verify)
+            or cost_verify < 0
+        ):
+            raise AdaptiveError("BAD_COST", "cost_verify must be a finite number >= 0")
+        if (
+            isinstance(k_min, bool) or not isinstance(k_min, int)
+            or isinstance(k_max, bool) or not isinstance(k_max, int)
+            or not 1 <= k_min <= k_max
+        ):
+            raise AdaptiveError("BAD_K_RANGE", "k_min/k_max must be ints with 1 <= k_min <= k_max")
         self.router = SpecRouter(heads, max_draft_len=k_max, margin=margin)
         self.cost_verify = cost_verify
         self.k_min = k_min
@@ -259,12 +291,17 @@ class RoutedDraftPlanner:
                     best = (utility, f"static:{head.head_id}", k, a_hat, cost, uniform)
         utility, mode, k, a_hat, cost, chosen = best  # unreachable None: see greedy_cap floor
 
-        # epsilon-decay exploration (deterministic, seeded, attested)
+        # epsilon-decay exploration (deterministic, seeded, attested).
+        # LAP183 v0.2.2 (kimi-v2 N3): the mode itself attests the
+        # exploration path ("explore:<base>") — keeping the greedy
+        # winner's label while k came from the seeded draw understated
+        # what actually happened.
         explored = False
         eps = max(EXPLORATION_FLOOR, 1.0 / math.sqrt(self.rounds_planned + 1))
         if self.k_max > self.k_min and self._rng.random() < eps:
             k = self._rng.randint(self.k_min, self.k_max)
             explored = True
+            mode = "explore:" + mode
             a_hat, utility = self._window_utility(chosen, k)
             cost = sum(self._draft_cost(chosen, p) for p in range(k))
 
@@ -312,17 +349,36 @@ class RoutedDraftPlanner:
         planned window). Fail-closed. Positions planned but never reached
         carry no verification outcome — they are not fed and not refused.
 
-        LAP183 (audit F2/F7): the ENTIRE round is fail-closed — a round
-        with ANY refused cell contributes nothing anywhere: the router is
-        not called (v0.2.0 ingested the clean cells of a partially-corrupt
-        round) and planner-level a_hat is untouched. Malformed inputs (bool
-        or non-int positions, non-numeric, non-finite, or negative counts)
-        and value-level corruption (accepted > drafted) are recorded
-        refusals — never a crash, never a silent drop (v0.2.0 raised
-        TypeError on strings and silently skipped negative drafted values
-        via its max(0, ...) clamp). Malformed POSITIONS are counted but not
-        reportable in the returned mapping (a bool is not a valid key)."""
-        k = plan["k"]
+        LAP183 (audit F2/F7 + kimi-v2 N2/N5): the ENTIRE round is
+        fail-closed — a round with ANY refused cell contributes nothing
+        anywhere: the router is not called (v0.2.0 ingested the clean
+        cells of a partially-corrupt round) and planner-level a_hat is
+        untouched. Malformed inputs (bool or non-int positions,
+        non-numeric, non-finite, or negative counts) and value-level
+        corruption (accepted > drafted) are recorded refusals — never a
+        crash, never a silent drop (v0.2.0 raised TypeError on strings
+        and silently skipped negative drafted values via its max(0, ...)
+        clamp). Malformed POSITIONS are counted but not reportable in the
+        returned mapping (a bool is not a valid key). ok=True is reserved
+        for router-validated INGESTION; valid cells of a voided round
+        return ok=False with reason VALID_BUT_ROUND_VOIDED (kimi-v2 N2:
+        callers summing ok flags must not mistake voided for ingested).
+        A malformed PLAN (missing/invalid k or assignment) is a recorded
+        PLAN_MALFORMED_REFUSED, never a KeyError crash (kimi-v2 N5)."""
+        try:
+            k = plan["k"]
+            plan_assignment = plan["assignment"]
+        except (KeyError, TypeError):
+            self.telemetry_refusals += 1
+            self.rounds_observed += 1
+            return {}
+        if (
+            isinstance(k, bool) or not isinstance(k, int) or k <= 0
+            or not isinstance(plan_assignment, dict)
+        ):
+            self.telemetry_refusals += 1
+            self.rounds_observed += 1
+            return {}
         out: Dict[int, Tuple[bool, str]] = {}
         reached: List[int] = []
         refused = False
@@ -358,12 +414,18 @@ class RoutedDraftPlanner:
             # the router or a_hat. The void itself is a recorded refusal
             # whenever the round carried ingestable cells.
             for p in reached:
-                out[p] = (True, "VALID_BUT_ROUND_VOIDED")
+                out[p] = (False, "VALID_BUT_ROUND_VOIDED")
             if reached:
                 self.telemetry_refusals += 1
             self.rounds_observed += 1
             return out
-        assignment = {p: plan["assignment"][p] for p in reached}
+        if any(p not in plan_assignment for p in reached):
+            # kimi-v2 N5: a plan whose assignment does not cover the
+            # reached window is malformed — refusal, not a KeyError.
+            self.telemetry_refusals += 1
+            self.rounds_observed += 1
+            return {p: (False, "PLAN_MALFORMED_REFUSED") for p in reached}
+        assignment = {p: plan_assignment[p] for p in reached}
         outcomes = self.router.observe_round(assignment, drafted, accepted)
         out.update(outcomes)
         # F2: aggregate only router-validated cells; a refused cell voids

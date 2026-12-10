@@ -63,8 +63,16 @@ class PlannerTests(unittest.TestCase):
         plan = pl.plan_round()
         self.assertTrue(pl.k_min <= plan["k"] <= pl.k_max)
         self.assertEqual(len(plan["assignment"]), pl.k_max)
-        self.assertIn(plan["mode"], ("routed", "static:heavy-early", "static:light-late"))
+        # v0.2.2 (kimi-v2 N3): mode attests the actual decision path —
+        # eps=1.0 on round 0 makes the first plan an exploration, and its
+        # mode is the explore-prefixed greedy winner, never a bare lie.
+        bases = ("routed", "static:heavy-early", "static:light-late")
+        self.assertTrue(
+            plan["mode"] in bases or (plan["mode"].startswith("explore:") and plan["mode"][8:] in bases),
+            f"mode must be a base mode or explore-prefixed base (got {plan['mode']})",
+        )
         self.assertIsInstance(plan["explored"], bool)
+        self.assertEqual(plan["explored"], plan["mode"].startswith("explore:"))
         self.assertIn("a_hat", plan)
         self.assertIn("utility", plan)
 
@@ -140,7 +148,7 @@ class PlannerTests(unittest.TestCase):
         blob = repr(rec) + repr(pl.decision_chain())
         for banned in ("prompt", "token_text", "message", "completion"):
             self.assertNotIn(banned, blob, f"receipt must be content-free: {banned!r}")
-        self.assertEqual(rec["spec"], "szl.specrouter.attested/0.2.1")
+        self.assertEqual(rec["spec"], "szl.specrouter.attested/0.2.2")
         self.assertEqual(rec["rounds_planned"], rec["rounds_observed"])
         self.assertGreaterEqual(rec["explored_rounds"], 0)
         self.assertIn("mode_counts", rec)
@@ -165,7 +173,10 @@ class PlannerTests(unittest.TestCase):
         plan = pl.plan_round()
         out = pl.observe_round(plan, {0: 1, 1: 1}, {0: 2, 1: 0})
         self.assertEqual(out[0][1], "CORRUPT_TELEMETRY_REFUSED")
-        self.assertTrue(out[1][0])
+        # v0.2.2 (kimi-v2 N2): valid cells of a voided round are ok=False —
+        # ok=True is reserved for router-validated ingestion.
+        self.assertFalse(out[1][0], "voided-valid cells must not claim ingestion success")
+        self.assertEqual(out[1][1], "VALID_BUT_ROUND_VOIDED")
         self.assertIsNone(pl.a_hat, "a partial-corrupt round must void the aggregate")
         self.assertGreaterEqual(pl.telemetry_refusals, 2)
         # positive control: a clean round updates a_hat normally
@@ -207,7 +218,9 @@ class PlannerTests(unittest.TestCase):
         Whole-round void semantics (F2): any refusal voids the ENTIRE
         round — the router ingests nothing from it, so every router cell
         stays at n=0. A round that carried ingestable cells when voided
-        records one extra refusal for the void itself."""
+        records one extra refusal for the void itself. v0.2.2 (kimi-v2
+        N2/N5): voided-valid cells report ok=False (ingestion-reserved
+        contract); a malformed plan is a refusal, never a KeyError."""
         pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0, k_min=2, k_max=2)
         plan = pl.plan_round()
         before = pl.telemetry_refusals
@@ -215,7 +228,8 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(pl.telemetry_refusals, before + 2)  # malformed cell + voided round
         self.assertFalse(out[0][0], "malformed drafted count must be reported refused")
         self.assertIn("MALFORMED", out[0][1])
-        self.assertTrue(out[1][0], "the clean cell is valid data, voided with the round")
+        self.assertFalse(out[1][0], "the clean cell is voided with the round, NOT ingested")
+        self.assertEqual(out[1][1], "VALID_BUT_ROUND_VOIDED")
         out = pl.observe_round(plan, {0: -1, 1: 1}, {0: 1, 1: 1})  # negative: refused, not silent
         self.assertEqual(pl.telemetry_refusals, before + 4)
         out = pl.observe_round(plan, {True: 1}, {True: 1})  # bool position: refused, not p1
@@ -224,6 +238,24 @@ class PlannerTests(unittest.TestCase):
         out = pl.observe_round(plan, {0: 1}, {0: None})  # None accepted: refused
         self.assertEqual(pl.telemetry_refusals, before + 6)
         self.assertIsNone(pl.a_hat)
+        # kimi-v2 N2 mixed case: malformed position PLUS valid cells —
+        # the valid cells are voided (ok=False), void recorded, router untouched.
+        # (A string position avoids the bool/1 dict-key collision.)
+        out = pl.observe_round(plan, {"x": 1, 0: 1, 1: 1}, {0: 1, 1: 1})
+        self.assertEqual(pl.telemetry_refusals, before + 8, "malformed-position refusal + round void")
+        self.assertEqual(out[0], (False, "VALID_BUT_ROUND_VOIDED"))
+        self.assertEqual(out[1], (False, "VALID_BUT_ROUND_VOIDED"))
+        self.assertNotIn("x", out, "a malformed position is not reportable as a key")
+        self.assertIsNone(pl.a_hat)
+        # kimi-v2 N5: a malformed PLAN is a recorded refusal, never a crash
+        out = pl.observe_round({}, {0: 1}, {0: 1})  # no k/assignment
+        self.assertEqual(out, {})
+        self.assertEqual(pl.telemetry_refusals, before + 9)
+        out = pl.observe_round({"k": 2, "assignment": {0: "heavy-early"}}, {0: 1, 1: 1}, {0: 1, 1: 1})
+        self.assertEqual(out, {0: (False, "PLAN_MALFORMED_REFUSED"), 1: (False, "PLAN_MALFORMED_REFUSED")})
+        self.assertEqual(pl.telemetry_refusals, before + 10)
+        out = pl.observe_round({"k": True, "assignment": {0: "heavy-early"}}, {0: 1}, {0: 1})
+        self.assertEqual(pl.telemetry_refusals, before + 11)
         # router cells untouched by any of it (whole-round void)
         for b in pl.router.bandits.values():
             for st in b.stats.values():
@@ -233,21 +265,36 @@ class PlannerTests(unittest.TestCase):
         """v0.2.1 (LAP183 audit F12): the static-fallback candidate must be
         evaluated with LIVE per-position estimates, and the fallback must
         win with mature telemetry present — not only on the zero-telemetry
-        prior path covered by the pre-existing test."""
+        prior path covered by the pre-existing test.
+
+        v0.2.2 (kimi-v2 N3): exploration disabled by construction
+        (k_min == k_max) so the greedy selection is pinned deterministically
+        — the old test asserted the mode of a plan whose k came from the
+        exploration draw. Window k=4: routed pays A's cost-1.0 tail on its
+        all-A incumbent assignment, static:B pays 0.5/step with a LIVE
+        mature 0.7067 estimate at p0, so the fallback must win. The a_hat
+        pin ((0.7067 + 3*0.34)/4 = 0.4317) fails if statics were scored on
+        priors alone (0.34)."""
         A = DraftHead(head_id="A", family="fam-a", position_prior=[0.80] * 8, cost_per_step=1.0)
         B = DraftHead(head_id="B", family="fam-b", position_prior=[0.34] * 8, cost_per_step=0.5)
-        pl = RoutedDraftPlanner([A, B], cost_verify=1.0)
+        pl = RoutedDraftPlanner([A, B], cost_verify=1.0, k_min=4, k_max=4)
         # mature telemetry: A is bad everywhere; B is good at p0 only.
         for _ in range(10):
             pl.router.observe_round({p: "A" for p in range(8)}, {p: 1 for p in range(8)}, {p: 0 for p in range(8)})
             pl.router.observe_round({0: "B"}, {0: 1}, {0: 1})
         self.assertGreaterEqual(pl.router.bandits[0].stats["B"].n, 10)
         plan = pl.plan_round()
+        self.assertFalse(plan["explored"], "k_min == k_max disables exploration")
         self.assertEqual(
             plan["mode"], "static:B",
             f"live-estimate fallback must win here (got {plan['mode']})",
         )
         self.assertEqual(plan["assignment"][0], "B")
+        expected_a_hat = (10 + 8 * 0.34) / 18  # B@p0 live posterior: (10 + 8*prior)/(10+8)
+        self.assertAlmostEqual(
+            plan["a_hat"], (expected_a_hat + 3 * 0.34) / 4, places=4,
+            msg="static fallback must score LIVE estimates, not priors",
+        )
         self.assertIn("static:B", pl.receipt()["mode_counts"])
 
     def test_fail_closed_constructors_and_costs(self):
@@ -338,7 +385,13 @@ class PlannerTests(unittest.TestCase):
         A = DraftHead(head_id="A", family="fam-a", position_prior=[0.50] * 8, cost_per_step=2.0)
         B = DraftHead(head_id="B", family="fam-b", position_prior=[0.34] * 8, cost_per_step=1.0)
         pl = RoutedDraftPlanner([A, B], cost_verify=1.0)
-        plan = pl.plan_round()
+        plan = None
+        for _ in range(200):
+            candidate = pl.plan_round()
+            if not candidate["explored"]:
+                plan = candidate
+                break
+        self.assertIsNotNone(plan, "exploration must eventually release the greedy plan")
         self.assertEqual(
             plan["mode"], "static:B",
             f"uniform cheap family must win on priors here (got {plan['mode']})",
@@ -346,6 +399,31 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(plan["assignment"][0], "B")
         rec = pl.receipt()
         self.assertIn("static:B", rec["mode_counts"])
+        self.assertTrue(all(m == "static:B" or m.startswith("explore:") for m in rec["mode_counts"]),
+                        "every mode must be a true path: base or explore-prefixed")
+
+    def test_exploration_attested_in_mode(self):
+        """v0.2.2 (LAP183 kimi-v2 N3): an explored decision's mode carries
+        the explore: prefix — the attested mode names the path that
+        actually produced k, not the greedy winner that was overridden."""
+        pl = RoutedDraftPlanner([HEAVY, LIGHT], cost_verify=1.0)  # k_max > k_min
+        first = pl.plan_round()
+        self.assertTrue(first["explored"], "eps=1.0 on round 0 must explore")
+        self.assertTrue(first["mode"].startswith("explore:"), first["mode"])
+        self.assertTrue(pl.explored_rounds >= 1)
+        self.assertIn(first["mode"], pl.receipt()["mode_counts"])
+
+    def test_constructor_fails_closed_on_nan_inf_bool_bounds(self):
+        """v0.2.2 (LAP183 kimi-v2 N4): NaN/inf cost_verify passed the old
+        `cost_verify < 0` check (NaN < 0 is False) and NaN-poisoned every
+        utility; bool/float k bounds passed the range check."""
+        for bad_cost in (float("nan"), float("inf"), -1.0, True):
+            with self.assertRaises(AdaptiveError, msg=f"cost_verify={bad_cost!r}"):
+                RoutedDraftPlanner([HEAVY], cost_verify=bad_cost)
+        for kw in (dict(k_min=True, k_max=8), dict(k_min=1, k_max=True),
+                   dict(k_min=1.0, k_max=8), dict(k_min=1, k_max=8.0)):
+            with self.assertRaises(AdaptiveError, msg=str(kw)):
+                RoutedDraftPlanner([HEAVY], **kw)
 
 
 if __name__ == "__main__":
