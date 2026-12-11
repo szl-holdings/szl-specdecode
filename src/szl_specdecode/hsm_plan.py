@@ -195,6 +195,8 @@ def plan_hsm(request) -> dict:
     (kept cells use the newest legal draft state when one exists, else
     the target state). Advisory only; nothing is trained or executed."""
     base = _validate_common(request)
+    if "detach_probability" in request:
+        raise PlanHold("HSM_UNEXPECTED_FIELDS")
     flavor = request.get("flavor", "uniform")
     if flavor not in FLAVORS:
         raise PlanHold("FLAVOR_INVALID")
@@ -231,10 +233,11 @@ def plan_hsm(request) -> dict:
                 draws.append(ProvenanceReceipt(
                     draw_id=draw_id, purpose="esr_replace", token_index=t,
                     prediction_depth=j, flavor=flavor, seed=seed,
-                    draw_index=1, algorithm="random.Random.random",
+                    draw_index=int(replace), algorithm="random.Random.random",
                     candidates=("keep", "replace"),
                     selected="replace" if replace else "keep", lag=None))
                 if replace:
+                    draw_id += 1
                     pick = sample_legal(cands, rng, draw_id, flavor,
                                        seed, t, j)
                     if isinstance(pick, Aborted):
@@ -242,7 +245,6 @@ def plan_hsm(request) -> dict:
                         break
                     src, receipt = pick
                     replaced = True
-                    draw_id += 1
                     draws.append(receipt)
                 else:
                     draft_cands = [c for c in cands
@@ -310,7 +312,7 @@ def plan_hsgd(request) -> dict:
             draws.append(ProvenanceReceipt(
                 draw_id=draw_id, purpose="hsgd_detach", token_index=t,
                 prediction_depth=j, flavor="hsgd", seed=seed,
-                draw_index=1, algorithm="random.Random.random",
+                draw_index=0 if detach else 1, algorithm="random.Random.random",
                 candidates=("detach", "flow"), selected="detach" if detach
                 else "flow", lag=j - 1 if j > 1 else None))
             cells.append({
