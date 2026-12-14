@@ -16,6 +16,10 @@
 
 Doctrine v11. **Λ = Conjecture 1 OPEN** (advisory; uniqueness unproven). MEASURED-or-null.
 
+## Scope and data boundary
+
+Whether the repository is non-clinical or excludes PHI and patient data is UNKNOWN; no synthetic-only boundary is stated.
+
 ## Status
 
 | Thing | Label | Method / what-NOT |
@@ -32,6 +36,15 @@ Thanks to the authors of speculative decoding, Medusa, EAGLE, NVIDIA TensorRT-LL
 Credit **Stephen Lutar**.
 
 ## Quick start
+
+## What this is NOT
+
+- GPU and fused draft kernels are UNAVAILABLE and are not claimed.
+- It is not a draft model, target model, CUDA kernel, or drop-in vLLM replacement; no model weights are bundled.
+- Speedup versus autoregressive decoding is null, and no tokens/s claim is made without a MEASURED draft/target pair receipt.
+- Energy is UNAVAILABLE because no meter is attached.
+- The equality-based CPU reference does not implement the probabilistic accept/correct rule for general distribution-preserving sampled speculative decoding; no sampled-mode speed, distribution, or quality claim is established.
+- A SHA3 receipt provides integrity of caller-declared inputs, not authentication of the target model, sampler, or runtime.
 
 ```bash
 pip install -e '.[dev]'
