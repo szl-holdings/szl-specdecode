@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Original SZL draft-then-verify speculative decoding silhouette with SHA3 acceptance receipts. Not a rehost of Medusa/EAGLE/vLLM."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
   { name = "Stephen P. Lutar Jr. / SZL Holdings" },
 ]
